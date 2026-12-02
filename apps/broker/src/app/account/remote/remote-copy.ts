@@ -43,7 +43,7 @@ export const ANY_CODE_NOTE = "The same code works on any device: the app you typ
  * releases (docs/vocabulary.md § Cross-app directions). The phone line names Android 1.1.10.0's Settings.
  */
 export const WHERE_TO_ENTER: Readonly<Record<RemoteRole, string>> = Object.freeze({
-  host: "On the PC: Back Channel Remote → Internet access → Register this PC.",
+  host: "On Windows, open Back Channel on your PC → Account → Connect this PC. On a Mac, choose Register this Mac.",
   remote: "On a phone: Back Channel Remote → Settings → Back Channel account → Register this phone. On a laptop you reach from: Back Channel Remote client → Internet access… → Register as a remote.",
 });
 
@@ -55,8 +55,22 @@ export const ADD_DEVICE_HINT = `Get a one-time code, then enter it on the device
  * owner has Internet access switched on there, so that is said in the same breath.
  */
 export function deviceRoleLine(role: RemoteRole, relayEnabled: boolean): string {
-  if (role === "host") return relayEnabled ? "PC · reachable" : "PC · reachable once Internet access is on at the PC";
+  if (role === "host") return relayEnabled ? "PC · relay on" : "PC · relay off";
   return "Phone or laptop · reaches your PCs";
+}
+
+/** What the owner can check from here. Registration and a published route are configuration, not a live probe. */
+export function connectionGuide(pc: { enabled: boolean; relayEnabled: boolean; routePublishedAt?: string | null; accountPairing?: boolean },
+  account: { rollout: boolean; entitled: boolean }, hasRemote: boolean): string {
+  if (!pc.enabled) return "This registration is disabled. Check the account connection on the PC.";
+  if (!account.rollout) return "The relay is switched off for this service. You can still use a local pairing on the same network.";
+  if (!account.entitled) return "Remote access is not enabled for this account. Check the account plan before trying away from home.";
+  if (!pc.relayEnabled) return "To use this PC away from home, turn on Reachable from anywhere on its Account page. On a Mac, turn on Allow internet access through the relay.";
+  if (pc.routePublishedAt === undefined) return "Open the host app on the PC to check its connection settings.";
+  if (!pc.routePublishedAt) return "The PC has not published a connection route yet. Open its host app and check the listener and relay status.";
+  if (!hasRemote) return "Use Add → A phone or laptop to register the device you want to connect from.";
+  if (pc.accountPairing === false) return "New devices need a pairing code from this PC. Already paired devices can open it from their PC list.";
+  return "On your phone or laptop, open the PC list and choose this computer. On first contact, compare its fingerprint with the one shown on the PC.";
 }
 
 /** The fallback name of an unlabelled device, by role. */

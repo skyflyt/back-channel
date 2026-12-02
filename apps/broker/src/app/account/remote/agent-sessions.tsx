@@ -1,5 +1,7 @@
 "use client";
 
+import { useCountdown } from "./use-countdown";
+
 /**
  * "Live agent sessions": the Remote page's card for remote app sessions (docs/remote-app-sessions.md).
  *
@@ -118,7 +120,6 @@ export default function AgentSessions() {
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [open, setOpen] = useState<Set<string>>(() => new Set());
-  const [now, setNow] = useState(() => Date.now());
   const [focus, setFocus] = useState<string | null>(null);
   const [needsPasskey, setNeedsPasskey] = useState<string | null>(null); // the request whose Approve needs a passkey added first
   const scrolled = useRef(false);
@@ -140,10 +141,10 @@ export default function AgentSessions() {
 
   // While anything waits or runs, refresh often and keep the countdowns moving; otherwise now and then.
   const active = !!data && (data.pending.length > 0 || data.live.length > 0);
+  const now = useCountdown(active);
   useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 1000);
     const refresh = setInterval(() => { if (document.visibilityState === "visible") load(); }, active ? 10_000 : 60_000);
-    return () => { clearInterval(tick); clearInterval(refresh); };
+    return () => { clearInterval(refresh); };
   }, [active, load]);
 
   // From an agent's approval link: bring that request into view, once.
@@ -297,7 +298,7 @@ export default function AgentSessions() {
             const ran = !!s.startedAt;
             const steps = s.actions ?? [];
             return (
-              <div key={s.id} className="ds-item" style={{ display: "block" }}>
+              <div key={s.id} id={`agent-session-${s.id}`} className="ds-item" style={{ display: "block" }}>
                 <div className="ds-iname">{s.startedBy.name} {ran ? "used" : "asked to use"} {desktop(s) ? `the whole PC (${s.pc.label})` : `${appList(s.apps)} on ${s.pc.label}`}</div>
                 <div className="ds-imeta">{s.statusText[0].toUpperCase() + s.statusText.slice(1)} · {when(s.endedAt ?? s.requestedAt)}{drivenBy(s)}</div>
                 {goalAndTask(s)}

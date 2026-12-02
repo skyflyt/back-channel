@@ -19,7 +19,7 @@
  * In demo mode (non-production, signed out) each source shows one sample row so the card can be reviewed.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Chip, PersonAvatar, shortHandle } from "@/components/ui/primitives";
 import { listsApi, openListsAt, whoName, type TaskView } from "./lists/api";
 import { when } from "./shared";
@@ -40,6 +40,7 @@ export interface HomeActivity {
   reviews: TaskView[];
   /** The plate's lists, for naming where a task lives. */
   listEmoji: Map<string, string | null>;
+  unavailable: string[] | null;
   reload: () => void;
 }
 
@@ -66,16 +67,28 @@ export function useHomeActivity(demoMode: boolean, enabled: boolean): HomeActivi
   const [secrets, setSecrets] = useState<SecretReq[]>([]);
   const [plate, setPlate] = useState<{ ok: TaskView[]; reviews: TaskView[]; lists: { id: string; emoji: string | null }[] }>({ ok: [], reviews: [], lists: [] });
 
+  const [unavailable, setUnavailable] = useState<string[] | null>(null);
+  const generation = useRef(0);
   const load = useCallback(async () => {
     if (demoMode || !enabled) return;
+    const request = ++generation.current;
     const get = async (path: string) => { try { const r = await fetch(path, { credentials: "include" }); return r.ok ? await r.json() : null; } catch { return null; } };
     const [a, s, b, p] = await Promise.all([get("/api/remote-app/sessions"), get("/api/support/invites"), get("/api/secret-broker"), listsApi.plate().catch(() => null)]);
-    if (a) setAgent({ pending: a.pending ?? [], live: a.live ?? [] });
-    if (s?.available) setSupport(s.pending ?? []);
-    if (b) setSecrets((b.requests ?? []).filter((r: SecretReq) => r.status === "open" && new Date(r.expiresAt).getTime() > Date.now()));
-    if (p) setPlate({ ok: p.ok_requests ?? [], reviews: p.waiting_on_you ?? [], lists: p.lists ?? [] });
+    if (request !== generation.current) return;
+    const missing: string[] = [];
+    if (!Array.isArray(a?.pending) || !Array.isArray(a?.live)) missing.push("PC sessions");
+    if (s?.available !== false && !Array.isArray(s?.pending)) missing.push("help codes");
+    if (!Array.isArray(b?.requests)) missing.push("secret requests");
+    if (!Array.isArray(p?.ok_requests) || !Array.isArray(p?.waiting_on_you)) missing.push("list reviews");
+    setUnavailable(missing);
+    setAgent({ pending: Array.isArray(a?.pending) ? a.pending : [], live: Array.isArray(a?.live) ? a.live : [] });
+    setSupport(s?.available && Array.isArray(s.pending) ? s.pending : []);
+    setSecrets(Array.isArray(b?.requests) ? b.requests.filter((r: SecretReq) =>
+      r.status === "open" && new Date(r.expiresAt).getTime() > Date.now()) : []);
+    setPlate({ ok: Array.isArray(p?.ok_requests) ? p.ok_requests : [], reviews: Array.isArray(p?.waiting_on_you) ? p.waiting_on_you : [],
+      lists: Array.isArray(p?.lists) ? p.lists : [] });
   }, [demoMode, enabled]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); return () => { ++generation.current; }; }, [load]);
   // Anything waiting here is short-lived (a secret request lives about 90 s): look again while the page is on screen.
   useEffect(() => {
     if (demoMode || !enabled) return;
@@ -84,9 +97,9 @@ export function useHomeActivity(demoMode: boolean, enabled: boolean): HomeActivi
   }, [demoMode, enabled, load]);
 
   if (demoMode) {
-    return { ...DEMO_ACTIVITY, okRequests: [DEMO_OK_TASK], listEmoji: new Map([["demo-list-1", "🛠️"]]), reload: () => {} };
+    return { ...DEMO_ACTIVITY, unavailable: [], okRequests: [DEMO_OK_TASK], listEmoji: new Map([["demo-list-1", "🛠️"]]), reload: () => {} };
   }
-  return { agentPending: agent.pending, agentLive: agent.live, supportPending: support, secretOpen: secrets, okRequests: plate.ok, reviews: plate.reviews, listEmoji: new Map(plate.lists.map((l) => [l.id, l.emoji])), reload: () => { void load(); } };
+  return { unavailable, agentPending: agent.pending, agentLive: agent.live, supportPending: support, secretOpen: secrets, okRequests: plate.ok, reviews: plate.reviews, listEmoji: new Map(plate.lists.map((l) => [l.id, l.emoji])), reload: () => { void load(); } };
 }
 
 /** One thing waiting on the person: who or what, the ask, and the actions. */
@@ -108,11 +121,13 @@ const SCOPE_LABELS: Record<string, string> = { "config.read": "read relevant set
 const plainScope = (scope: string) => SCOPE_LABELS[scope] ?? scope.replace(/[._]/g, " ");
 const appList = (apps: string[]) => (apps.length <= 1 ? apps.join("") : `${apps.slice(0, -1).join(", ")} and ${apps[apps.length - 1]}`);
 
-export function HomeApprovals({ inbox, yours, activity, demoMode, busy, onAccept, onReject, onOpenRequest, onOpenThread, onOpenLists }: {
+export function HomeApprovals({ inbox, yours, activity, unavailable, reload, demoMode, busy, onAccept, onReject, onOpenRequest, onOpenThread, onOpenLists }: {
   inbox: ApprovalInboxReq[];
   /** Open threads where it is the person's turn. */
   yours: ApprovalThread[];
   activity: HomeActivity;
+  unavailable: string[] | null;
+  reload: () => void;
   demoMode: boolean;
   busy: string;
   onAccept: (id: string, who: string) => void;
@@ -138,13 +153,17 @@ export function HomeApprovals({ inbox, yours, activity, demoMode, busy, onAccept
     <div className="ds-card" id="approvals" style={{ marginBottom: 22, borderColor: total ? "var(--ds-acc-line)" : undefined }}>
       <h2 className="ds-cardh">Approvals{total ? ` (${total})` : ""}</h2>
       <p className="ds-cardsub">Everything waiting on you, in one place. Nothing here happens until you say so.</p>
-      {total === 0 && <p className="ds-fine" style={{ margin: 0 }}>Nothing is waiting on you right now.</p>}
+      {unavailable === null && <p className="ds-fine" role="status">Checking for requests…</p>}
+      {unavailable && unavailable.length > 0 && <p className="ds-fine" role="status">
+        Couldn&apos;t check {unavailable.join(", ")}. <button className="ds-btn ghost" onClick={reload}>Check again</button>
+      </p>}
+      {total === 0 && unavailable?.length === 0 && <p className="ds-fine" style={{ margin: 0 }}>Nothing is waiting on you right now.</p>}
 
       {activity.secretOpen.map((r) => (
         <Row key={`sec-${r.id}`} lead={<Icon>🔑</Icon>}
           title={<><Chip tone="acc">Secret</Chip> {r.requester?.agent ?? "An agent"} on {r.machine} wants <strong>{r.name}</strong></>}
           meta={<>{r.mode}{" · "}code <span className="ds-mono">{r.code}</span> · asked {when(r.raisedAt)}. Approve with your passkey after checking the code matches the PC.</>}>
-          <Open href="/account/remote#secrets">Review</Open>
+          <Open href={`/account/remote#secret-request-${encodeURIComponent(r.id)}`}>Review</Open>
         </Row>
       ))}
 
@@ -152,7 +171,7 @@ export function HomeApprovals({ inbox, yours, activity, demoMode, busy, onAccept
         <Row key={`ag-${s.id}`} lead={<Icon>🖥️</Icon>}
           title={<><Chip tone="acc">PC</Chip> {s.startedBy.name} wants to use {s.scope === "desktop" ? `the whole PC (${s.pc.label})` : `${appList(s.apps)} on ${s.pc.label}`} for {s.minutes} minutes</>}
           meta={<>{s.goal} · asked {when(s.requestedAt)}. Approving asks for your passkey.</>}>
-          <Open href="/account/remote#agent-sessions">Review</Open>
+          <Open href={`/account/remote#agent-session-${encodeURIComponent(s.id)}`}>Review</Open>
         </Row>
       ))}
 
@@ -160,7 +179,7 @@ export function HomeApprovals({ inbox, yours, activity, demoMode, busy, onAccept
         <Row key={`sup-${p.id}`} lead={<Icon>🤝</Icon>}
           title={<><Chip tone="acc">Help code</Chip> {p.requestedBy.name} asked for a code to help {p.for}</>}
           meta={<>{p.task} · up to {p.minutes} minutes · asked {when(p.requestedAt)}. Approving shows you the code once.</>}>
-          <Open href="/account/remote#support-sessions">Review</Open>
+          <Open href={`/account/remote#support-${encodeURIComponent(p.id)}`}>Review</Open>
         </Row>
       ))}
 
@@ -214,7 +233,7 @@ export function LiveAgentSessions({ live }: { live: AgentSession[] }) {
             <div className="ds-iname">{s.status === "blocked" ? <Chip tone="warn">Paused</Chip> : <Chip tone="ok">Running</Chip>} {s.startedBy.name} is using {s.scope === "desktop" ? `the whole PC (${s.pc.label})` : `${appList(s.apps)} on ${s.pc.label}`}</div>
             <div className="ds-imeta">{s.goal}{s.startedAt ? ` · started ${when(s.startedAt)}` : ""}</div>
           </div>
-          <div className="ds-iright"><Open href="/account/remote#agent-sessions">Watch</Open></div>
+          <div className="ds-iright"><Open href={`/account/remote#agent-session-${encodeURIComponent(s.id)}`}>Watch</Open></div>
         </div>
       ))}
     </>

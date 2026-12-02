@@ -35,14 +35,14 @@ import AgentsReadiness from "./agents-readiness";
 import SecretsCard from "./secrets-card";
 import AgentsSection from "./agents-section";
 import AddDevice, { type AddChoice } from "./add-device";
-import { ROLE_NOUN, deviceRoleLine, type RemoteRole } from "./remote-copy";
+import { ROLE_NOUN, connectionGuide, deviceRoleLine, type RemoteRole } from "./remote-copy";
 
 // Where the apps are published (a public repository; the source repository is private). The page
 // links to it rather than fetching it: connect-src is 'self', and a download list that is always
 // the releases page cannot go stale.
 const RELEASES_URL = "https://github.com/skyflyt/appbridge-releases/releases";
 
-interface RemoteDevice { id: string; role: RemoteRole; label: string | null; relayEnabled: boolean; enabled: boolean; connectorSpkiSha256: string; createdAt: string; revokedAt: string | null; }
+interface RemoteDevice { id: string; role: RemoteRole; label: string | null; relayEnabled: boolean; enabled: boolean; connectorSpkiSha256: string; createdAt: string; revokedAt: string | null; routePublishedAt?: string | null; accountPairing?: boolean; }
 interface DevicesReply { rollout: boolean; entitled: boolean; devices: RemoteDevice[]; }
 interface Connection { hostDeviceId: string; remoteDeviceId: string; at: string; }
 // GET /api/appbridge/v1/billing/status (docs/remote-paid-tier.md). null = billing isn't offered here.
@@ -69,7 +69,7 @@ const deviceName = (d: RemoteDevice | undefined, fallback: string) => d?.label |
 const ADD_PARAM: Record<string, AddChoice> = { agent: "agent", pc: "host", host: "host", phone: "remote", laptop: "remote", remote: "remote" };
 
 /** The plan: what the account has, and the one Stripe action that fits (subscribe or manage). */
-function PlanCard({ billing, busy, message, onOpen }: { billing: BillingStatus; busy: string; message: string; onOpen: (kind: "checkout" | "portal") => void }) {
+function PlanCard({ billing, busy, message, demo, onOpen }: { billing: BillingStatus; busy: string; message: string; demo: boolean; onOpen: (kind: "checkout" | "portal") => void }) {
   const manageable = !!billing.status && MANAGEABLE.has(billing.status);
   const troubled = billing.status === "past_due" || billing.status === "unpaid";
   let line: string;
@@ -89,10 +89,10 @@ function PlanCard({ billing, busy, message, onOpen }: { billing: BillingStatus; 
       )}
       {(billing.plan === "none" || manageable) && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14 }}>
         {billing.plan === "none" && !manageable && (
-          <button className="ds-btn" disabled={busy === "checkout"} onClick={() => onOpen("checkout")}>Subscribe to Remote</button>
+          <button className="ds-btn" disabled={demo || !!busy} onClick={() => onOpen("checkout")}>Subscribe to Remote</button>
         )}
         {manageable && (
-          <button className={billing.plan === "none" ? "ds-btn" : "ds-btn ghost"} disabled={busy === "portal"} onClick={() => onOpen("portal")}>Manage subscription</button>
+          <button className={billing.plan === "none" ? "ds-btn" : "ds-btn ghost"} disabled={demo || !!busy} onClick={() => onOpen("portal")}>Manage subscription</button>
         )}
       </div>}
       {message && <p className="ds-fine" style={{ marginTop: 12 }} aria-live="polite">{message}</p>}
@@ -101,8 +101,9 @@ function PlanCard({ billing, busy, message, onOpen }: { billing: BillingStatus; 
 }
 
 /** PCs, or Phones and laptops: the connected devices of one role, each with Revoke. */
-function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, onRevoke, note }: {
-  id: string; title: string; sub: string; devices: RemoteDevice[]; revokedCount: number; empty: string; busy: string; onRevoke: (d: RemoteDevice) => void; note?: string;
+function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, onRevoke, note, guide }: {
+  id: string; title: string; sub: string; devices: RemoteDevice[]; revokedCount: number; empty: string; busy: string; demo: boolean; onRevoke: (d: RemoteDevice) => void; note?: string;
+  guide?: (device: RemoteDevice) => { next: string; lastAttempt?: string };
 }) {
   return (
     <div className="ds-card" id={id}>
@@ -110,15 +111,23 @@ function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, onRevo
       <p className="ds-cardsub">{sub}</p>
       {note && <p className="ds-fine" style={{ margin: "0 0 10px" }}>{note}</p>}
       {devices.length === 0 && <p className="ds-cardsub" style={{ margin: 0 }}>{empty}</p>}
-      {devices.map((d) => (
-        <div key={d.id} className="ds-item" style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <div style={{ flex: 1 }}>
-            <div className="ds-iname">{deviceName(d, "")}</div>
-            <div className="ds-imeta">{deviceRoleLine(d.role, d.relayEnabled)} · connected {ago(d.createdAt)}</div>
+      {devices.map((d) => {
+        const details = guide?.(d);
+        return (
+          <div key={d.id} className="ds-item" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+              <div className="ds-iname">{deviceName(d, "")}</div>
+              <div className="ds-imeta">{deviceRoleLine(d.role, d.relayEnabled)} · registered <time dateTime={d.createdAt} title={new Date(d.createdAt).toLocaleString()}>{ago(d.createdAt)}</time></div>
+              {details && <details style={{ marginTop: 8 }}>
+                <summary className="ds-link" aria-label={`Connection guide for ${deviceName(d, "this PC")}`} style={{ cursor: "pointer", display: "list-item", width: "fit-content" }}>Connection guide</summary>
+                <p className="ds-cardsub" style={{ margin: "6px 0" }}>{details.next}</p>
+                {details.lastAttempt && <p className="ds-fine">{details.lastAttempt}</p>}
+              </details>}
+            </div>
+            <button className="ds-btn danger" disabled={demo || !!busy} aria-label={`Revoke ${deviceName(d, "device")}`} onClick={() => onRevoke(d)}>Revoke</button>
           </div>
-          <button className="ds-btn danger" disabled={busy === d.id} onClick={() => onRevoke(d)}>Revoke</button>
-        </div>
-      ))}
+        );
+      })}
       {revokedCount > 0 && <p className="ds-fine" style={{ marginTop: 12 }}>{revokedCount} revoked {revokedCount === 1 ? "device" : "devices"} hidden.</p>}
     </div>
   );
@@ -128,7 +137,12 @@ export default function DevicesPage() {
   const [state, setState] = useState<"loading" | "unauth" | "ready" | "error">("loading");
   const [demo, setDemo] = useState(false);
   const [data, setData] = useState<DevicesReply | null>(null);
-  const [connections, setConnections] = useState<Connection[]>([]);
+  const [connections, setConnections] = useState<Connection[] | null>(null);
+  const [historyError, setHistoryError] = useState(false);
+  const [missingLink, setMissingLink] = useState(false);
+  const loadVersion = useRef(0);
+  const billingVersion = useRef(0);
+  const approval = useRef<Promise<void> | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState("");
   const [billing, setBilling] = useState<BillingStatus | null>(null);
@@ -158,33 +172,49 @@ export default function DevicesPage() {
 
   // Billing is optional: when it isn't configured the status route answers 503 and the plan card hides.
   const loadBilling = useCallback(async (): Promise<BillingStatus | null> => {
+    const version = ++billingVersion.current;
     try {
       const r = await fetch("/api/appbridge/v1/billing/status", { credentials: "include" });
       const b: BillingStatus | null = r.ok ? await r.json() : null;
-      setBilling(b); return b;
-    } catch { setBilling(null); return null; }
+      if (version === billingVersion.current) setBilling(b);
+      return b;
+    } catch { if (version === billingVersion.current) setBilling(null); return null; }
   }, []);
 
   const load = useCallback(async () => {
+    const version = ++loadVersion.current;
     try {
-      await consumeApprovalLink(); // an agent's one-tap approval link signs the person in first
+      // Remounts and refreshes must wait for the same one-time sign-in exchange.
+      approval.current ??= consumeApprovalLink();
+      await approval.current;
+      if (version !== loadVersion.current) return;
       const r = await fetch("/api/appbridge/v1/account/devices", { credentials: "include" });
+      if (version !== loadVersion.current) return;
       if (r.status === 401) {
+        ++billingVersion.current;
+        setHistoryError(false);
         // Non-production only: a signed-out visit shows the fixture, like the dashboard's demo mode, so the page
         // can be reviewed without a database. Production always shows the signed-out card.
         if (process.env.NODE_ENV !== "production") { setDemo(true); setData(DEMO_DEVICES.devices); setConnections(DEMO_DEVICES.connections); setBilling(DEMO_DEVICES.billing); setState("ready"); return; }
         setState("unauth"); return;
       }
       if (!r.ok) { setState("error"); return; }
-      setData(await r.json());
-      const c = await fetch("/api/appbridge/v1/account/connections", { credentials: "include" });
-      if (c.ok) setConnections((await c.json()).connections ?? []);
-      await loadBilling();
-      setState("ready");
-    } catch { setState("error"); }
+      const devices: DevicesReply = await r.json();
+      if (version !== loadVersion.current) return;
+      setDemo(false); setData(devices); setState("ready");
+      setHistoryError(false); setConnections(null);
+      void loadBilling();
+      try {
+        const c = await fetch("/api/appbridge/v1/account/connections", { credentials: "include" });
+        if (!c.ok) throw new Error("Connection history unavailable");
+        const history = await c.json();
+        if (!Array.isArray(history.connections)) throw new Error("Invalid connection history");
+        if (version === loadVersion.current) setConnections(history.connections);
+      } catch { if (version === loadVersion.current) setHistoryError(true); }
+    } catch { if (version === loadVersion.current) setState("error"); }
   }, [loadBilling]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { void load(); return () => { ++loadVersion.current; ++billingVersion.current; }; }, [load]);
 
   // Deep links: ?add= opens the Add flow on a path; #agents (and the cards' ids) scroll into view once rendered.
   useEffect(() => {
@@ -192,9 +222,31 @@ export default function DevicesPage() {
     if (add) { setAddOpen(true); setAddChoice(ADD_PARAM[add] ?? null); }
   }, []);
   useEffect(() => {
-    if (state !== "ready" || !/^#[a-z-]+$/.test(window.location.hash)) return;
-    const el = document.getElementById(window.location.hash.slice(1));
-    if (el) setTimeout(() => el.scrollIntoView({ block: "start" }), 50);
+    const root = cardsRef.current;
+    if (state !== "ready" || !root) return;
+    let observer: MutationObserver | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => { observer?.disconnect(); clearTimeout(timer); };
+    const reveal = () => {
+      stop(); setMissingLink(false);
+      const id = window.location.hash.slice(1);
+      if (!/^[a-zA-Z0-9_-]{1,160}$/.test(id)) return;
+      const request = /^(agent-session-|secret-request-|support-)/.test(id) && id !== "support-sessions";
+      const find = () => {
+        const el = document.getElementById(id);
+        if (!el || !root.contains(el)) return false;
+        stop();
+        if (request) { el.tabIndex = -1; el.focus({ preventScroll: true }); }
+        el.scrollIntoView({ block: request ? "center" : "start" });
+        return true;
+      };
+      if (find()) return;
+      observer = new MutationObserver(find);
+      observer.observe(root, { childList: true, subtree: true });
+      timer = setTimeout(() => { stop(); if (request) setMissingLink(true); }, 12000);
+    };
+    reveal(); window.addEventListener("hashchange", reveal);
+    return () => { stop(); window.removeEventListener("hashchange", reveal); };
   }, [state]);
 
   // Back from Stripe Checkout: the subscription arrives by webhook, usually within seconds.
@@ -209,6 +261,7 @@ export default function DevicesPage() {
     const poll = async () => {
       if (stopped) return;
       const b = await loadBilling();
+      if (stopped) return;
       if (b?.source === "subscription") { setBillingMessage("You're subscribed. Remote access is on."); load(); return; }
       if (++tries < 10) setTimeout(poll, 2000);
       else setBillingMessage("Payment received. It can take a minute to show here; refresh if it doesn't.");
@@ -234,18 +287,27 @@ export default function DevicesPage() {
   }
 
   async function revoke(d: RemoteDevice) {
-    if (!window.confirm(`Revoke ${deviceName(d, "this device")}? It stops reaching your PCs through the relay within a minute. Connections on your own network are not changed.`)) return;
+    const effect = d.role === "host" ? "Phones and laptops will lose relay access to this PC." : "This device will lose relay access to your PCs.";
+    if (demo || !window.confirm(`Revoke ${deviceName(d, "this device")}? ${effect} Local network pairings still work.`)) return;
     setBusy(d.id);
-    const r = await mutate(`/api/appbridge/v1/account/devices/${encodeURIComponent(d.id)}`, "DELETE");
-    setBusy("");
-    setMessage(r.ok ? `${deviceName(d, "Device")} revoked.` : "Couldn't revoke that device. Try again.");
-    load();
+    try {
+      const r = await mutate(`/api/appbridge/v1/account/devices/${encodeURIComponent(d.id)}`, "DELETE");
+      if (!r.ok) throw new Error("Revoke failed");
+      setMessage(`${deviceName(d, "Device")} revoked.`);
+      await load();
+    } catch { setMessage("Couldn't confirm revocation. Check the device list and try again."); }
+    finally { setBusy(""); }
   }
 
   const byId = new Map((data?.devices ?? []).map((d) => [d.id, d]));
   const live = (data?.devices ?? []).filter((d) => !d.revokedAt);
   const pcs = live.filter((d) => d.role === "host");
   const phones = live.filter((d) => d.role === "remote");
+  const latest = new Map<string, Connection>();
+  for (const attempt of connections ?? []) {
+    if (!latest.has(attempt.hostDeviceId)) latest.set(attempt.hostDeviceId, attempt);
+  }
+  const hasRemote = phones.some(d => d.enabled);
   const revokedPcs = (data?.devices ?? []).filter((d) => d.revokedAt && d.role === "host").length;
   const revokedPhones = (data?.devices ?? []).filter((d) => d.revokedAt && d.role === "remote").length;
   const access = !data ? "" : !data.rollout ? "Remote access through the relay is switched off for now."
@@ -263,6 +325,7 @@ export default function DevicesPage() {
         <h1 className="ds-h1">Devices</h1>
         <p className="ds-sub">Your agents, the PCs they and your phone can reach, and the phones and laptops you reach from. Everything stays end-to-end encrypted: the relay cannot see your screen or typing.</p>
 
+        {state === "ready" && missingLink && <p className="ds-fine" role="status">Couldn&apos;t locate that request. Check the current requests below or <a href="/account#approvals">return to Home</a>.</p>}
         {state === "loading" && <div className="ds-card"><div className="ds-skel" style={{ width: 260, height: 16 }} /></div>}
         {state === "unauth" && (
           <div className="ds-card">
@@ -270,7 +333,7 @@ export default function DevicesPage() {
             <a className="ds-btn" style={{ textDecoration: "none", display: "inline-block" }} href="/login">Sign in</a>
           </div>
         )}
-        {state === "error" && <div className="ds-card"><p className="ds-fine">Couldn&apos;t load your devices. Refresh to try again.</p></div>}
+        {state === "error" && <div className="ds-card"><p className="ds-fine" role="status">Couldn&apos;t load your devices.</p><button className="ds-btn ghost" onClick={() => { setState("loading"); void load(); }}>Retry</button></div>}
 
         {state === "ready" && data && present.length > 2 && (
           <nav className="ds-jump" aria-label="On this page">
@@ -286,12 +349,17 @@ export default function DevicesPage() {
 
             <AgentsSection demo={demo} connectOpen={addChoice === "agent"} onConnectOpenChange={(open) => { if (open) { setAddOpen(true); setAddChoice("agent"); } else setAddChoice((c) => (c === "agent" ? null : c)); }} />
 
-            <DeviceList id="pcs" title="PCs" devices={pcs} revokedCount={revokedPcs} busy={busy} onRevoke={revoke}
-              sub="Computers running Back Channel on your PC. Your phone can reach them, and your agents can use them, after your OK."
+            <DeviceList id="pcs" title="PCs" devices={pcs} revokedCount={revokedPcs} busy={busy} demo={demo} onRevoke={revoke}
+              guide={pc => {
+                const attempt = latest.get(pc.id);
+                return { next: connectionGuide(pc, data, hasRemote), lastAttempt: attempt &&
+                  `Last relay attempt from ${deviceName(byId.get(attempt.remoteDeviceId), "a removed device")} · ${ago(attempt.at)}` };
+              }}
+              sub="Computers registered to your account. Open a connection guide to see how to reach a PC from your phone or laptop."
               empty="No PCs connected yet. Add → A PC gives you the code to type there."
               note={access} />
 
-            <DeviceList id="phones" title="Phones and laptops" devices={phones} revokedCount={revokedPhones} busy={busy} onRevoke={revoke}
+            <DeviceList id="phones" title="Phones and laptops" devices={phones} revokedCount={revokedPhones} busy={busy} demo={demo} onRevoke={revoke}
               sub="Devices running Back Channel on your phone, or the client on a laptop, that reach your PCs. Your phone is also where you approve things."
               empty="No phones or laptops connected yet. Add → A phone or laptop gives you the code to type there." />
             {message && <p className="ds-fine" style={{ margin: "-6px 0 0" }} aria-live="polite">{message}</p>}
@@ -304,7 +372,7 @@ export default function DevicesPage() {
 
             <SupportSessions />
 
-            {billing && <PlanCard billing={billing} busy={busy} message={billingMessage} onOpen={openStripe} />}
+            {billing && <PlanCard demo={demo} billing={billing} busy={busy} message={billingMessage} onOpen={openStripe} />}
 
             <div className="ds-card" id="get-apps">
               <div className="ds-cardh">Get the apps</div>
@@ -316,8 +384,10 @@ export default function DevicesPage() {
             <div className="ds-card" id="connections">
               <div className="ds-cardh">Connection attempts in the last 7 days</div>
               <p className="ds-cardsub">Which device was let through the relay to which PC, and when. Each entry is an attempt: it is recorded when the connection is allowed, so one that then failed to connect still appears. Nothing else is recorded, and entries are deleted after 7 days.</p>
-              {connections.length === 0 && <p className="ds-fine" style={{ margin: 0 }}>No relayed connection attempts in the last 7 days.</p>}
-              {connections.map((c, i) => (
+              {historyError && <p className="ds-fine" role="status">Connection history is unavailable. <button className="ds-btn ghost" onClick={() => void load()}>Retry</button></p>}
+              {!historyError && connections === null && <p className="ds-fine" role="status">Loading connection history…</p>}
+              {connections?.length === 0 && <p className="ds-fine" style={{ margin: 0 }}>No relayed connection attempts in the last 7 days.</p>}
+              {connections?.map((c, i) => (
                 <div key={`${c.at}-${i}`} className="ds-item">
                   <div className="ds-iname">{deviceName(byId.get(c.remoteDeviceId), "A removed device")} → {deviceName(byId.get(c.hostDeviceId), "a removed PC")}</div>
                   <div className="ds-imeta">{ago(c.at)}</div>

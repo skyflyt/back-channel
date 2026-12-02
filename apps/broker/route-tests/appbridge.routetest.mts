@@ -38,7 +38,7 @@ function table(name: string, defaults: () => Row = () => ({})) {
 const db: any = {
   account: table("account"),
   accountAudit: table("accountAudit", () => ({ createdAt: new Date() })),
-  appBridgeDevice: table("device", () => ({ label: null, enabled: true, relayEnabled: false, createdAt: new Date(), revokedAt: null })),
+  appBridgeDevice: table("device", () => ({ label: null, enabled: true, relayEnabled: false, routeDescriptor: null, identitySpkiSha256: null, accountPairing: false, routeUpdatedAt: null, createdAt: new Date(), revokedAt: null })),
   appBridgeCredential: table("credential", () => ({ createdAt: new Date(), revokedAt: null })),
   appBridgeDeviceCode: table("code", () => ({ createdAt: new Date(), usedAt: null })),
   appBridgePairing: table("pairing", () => ({ attestedAt: new Date(), withdrawnAt: null })),
@@ -1656,6 +1656,16 @@ test("account pairing: a phone sees the account's relay-on PCs with their pins a
   await setRelay(host, true);
   assert.deepEqual((await (await hostsFor(remote)).json()).hosts, [], "relay on but no route published yet");
   assert.equal((await publish(host, { identitySpkiSha256: id.pinHex, descriptor: id.descriptor(host.deviceId), lanEndpoint: "https://192.168.1.20:47641", accountPairing: true })).status, 200);
+  // These registered PCs sort before the eligible one and must not consume its discovery budget.
+  const inactive = Array.from({ length: 50 }, (_, i) => ({ ...tables.device.find(d => d.id === host.deviceId),
+    id: "offline-" + i, relayEnabled: false, createdAt: new Date(0) }));
+  tables.device.unshift(...inactive);
+  const dashboard = await (await (await routes.devices()).GET(req("GET", undefined, cookie("a")))).json();
+  const pc = dashboard.devices.find((d: Row) => d.id === host.deviceId);
+  assert.equal(pc.accountPairing, true);
+  assert.ok(Date.parse(pc.routePublishedAt) > 0);
+  assert.ok(!("routeDescriptor" in pc) && !("lanEndpoint" in pc) && !("pushToken" in pc));
+  assert.ok(!("accountPairing" in dashboard.devices.find((d: Row) => d.id === remote.deviceId)));
   let list = (await (await hostsFor(remote)).json()).hosts;
   assert.equal(list.length, 1, "never another account's PC");
   assert.deepEqual([list[0].hostDeviceId, list[0].label, list[0].identitySpkiSha256, list[0].lanEndpoint, list[0].paired, list[0].canEnrol, list[0].revokedThere, list[0].enrollmentId],
@@ -1813,5 +1823,5 @@ test("account pairing: the route publish body is read under the streaming cap, s
   const chunked = new NextRequest("https://back-channel.app/api/appbridge/v1/x", { method: "PUT", headers: { "content-type": "application/json", ...bearer(host.credential) },
     body: new ReadableStream({ start(c) { for (let i = 0; i < big.length; i += 1024) c.enqueue(new TextEncoder().encode(big.slice(i, i + 1024))); c.close(); } }), duplex: "half" } as RequestInit);
   assert.equal((await (await routeRoutes.publish()).PUT(chunked)).status, 413);
-  assert.equal(tables.device.find((d: any) => d.id === host.deviceId).routeDescriptor, undefined, "nothing stored");
+  assert.equal(tables.device.find((d: any) => d.id === host.deviceId).routeDescriptor, null, "nothing stored");
 });
