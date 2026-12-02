@@ -1,5 +1,7 @@
 "use client";
 
+import { useCountdown } from "./use-countdown";
+
 /**
  * "Help someone": the Remote page's card for one-time remote support (docs/remote-support.md).
  *
@@ -105,7 +107,6 @@ export default function SupportSessions() {
   const [minted, setMinted] = useState<Minted | null>(null);
   const [copied, setCopied] = useState("");
   const [open, setOpen] = useState<Set<string>>(() => new Set());
-  const [now, setNow] = useState(() => Date.now());
   const [focus, setFocus] = useState<string | null>(null);
   const [needsPasskey, setNeedsPasskey] = useState<string | null>(null); // the request whose Approve needs a passkey added first
   const scrolled = useRef(false);
@@ -128,10 +129,10 @@ export default function SupportSessions() {
   useEffect(() => { setFocus(new URLSearchParams(window.location.search).get("support")); load(); }, [load]);
 
   const active = !!data && (data.pending.length > 0 || data.codes.length > 0 || data.live.length > 0);
+  const now = useCountdown(active || !!minted);
   useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 1000);
     const refresh = setInterval(() => { if (document.visibilityState === "visible") load(); }, active ? 10_000 : 60_000);
-    return () => { clearInterval(tick); clearInterval(refresh); };
+    return () => { clearInterval(refresh); };
   }, [active, load]);
 
   useEffect(() => {

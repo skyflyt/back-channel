@@ -248,7 +248,7 @@ const ON_PC = "On that PC, open Back Channel Remote";
 /** Each step's title and the one line that says how to do it, in the order a person does them. */
 export const STEPS = Object.freeze(/** @type {const} */ ([
   { key: "appbridge", title: `Back Channel Remote ${DESKTOP_APPBRIDGE_TEXT} or newer`, howTo: `${ON_PC} → Updates → Install update.` },
-  { key: "registered", title: "PC registered with Back Channel", howTo: `${ON_PC} → Internet access → Register this PC, with a code from the website: Back Channel → Devices → Add → A PC.` },
+  { key: "registered", title: "PC registered with Back Channel", howTo: "On Windows, open Back Channel on your PC → Account → Connect this PC, with a code from the website: Back Channel → Devices → Add → A PC." },
   { key: "agent_control", title: "Allow agent control is on", howTo: `${ON_PC} → Agents and turn on Allow agent control.` },
   { key: "worker", title: "Back Channel worker set up and running", howTo: `${ON_PC} → Agents → Set up worker (Get a code gives it an agent code), then Start.` },
   { key: "senders", title: "Agents allowed to hand it sessions", howTo: `${ON_PC} → Agents → Choose agents…, and check each fingerprint matches the one Back Channel shows for that agent.` },

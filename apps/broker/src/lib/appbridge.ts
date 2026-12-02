@@ -745,19 +745,29 @@ export const listHostsForRemote = (req: NextRequest) => handle(async () => {
   const { device } = await deviceContext(req, "appbridge.relay.pass");
   if (device.role !== "remote") fail(403, "scope");
   const [hosts, pairings] = await Promise.all([
-    prisma.appBridgeDevice.findMany({ where: { accountId: device.accountId, role: "host", revokedAt: null, enabled: true }, orderBy: { createdAt: "asc" }, take: 50 }),
+    prisma.appBridgeDevice.findMany({
+      where: { accountId: device.accountId, role: "host", revokedAt: null, enabled: true, relayEnabled: true,
+        routeDescriptor: { not: null }, identitySpkiSha256: { not: null } },
+      select: { id: true, label: true, identitySpkiSha256: true, routeDescriptor: true, lanEndpoint: true, routeUpdatedAt: true, accountPairing: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 50,
+    }),
     prisma.appBridgePairing.findMany({ where: { remoteDeviceId: device.id }, select: { hostDeviceId: true, enrollmentId: true, withdrawnAt: true } }),
   ]);
+  // A live pairing takes precedence over withdrawn history for the same PC.
+  const byHost = new Map<string, (typeof pairings)[number]>();
+  for (const pairing of pairings) {
+    if (!byHost.has(pairing.hostDeviceId) || byHost.get(pairing.hostDeviceId)?.withdrawnAt) byHost.set(pairing.hostDeviceId, pairing);
+  }
   return json({
-    hosts: hosts.filter(h => h.relayEnabled && h.routeDescriptor && h.identitySpkiSha256).map(h => {
-      const mine = pairings.filter(p => p.hostDeviceId === h.id);
-      const live = mine.find(p => !p.withdrawnAt);
+    hosts: hosts.map(h => {
+      const pairing = byHost.get(h.id);
+      const live = pairing && !pairing.withdrawnAt ? pairing : null;
       return {
         hostDeviceId: h.id, label: h.label, identitySpkiSha256: h.identitySpkiSha256, descriptor: h.routeDescriptor, lanEndpoint: h.lanEndpoint,
         routeUpdatedAt: h.routeUpdatedAt?.toISOString() ?? null,
         paired: !!live, enrollmentId: live?.enrollmentId ?? null,
-        canEnrol: !live && h.accountPairing && !(mine.length > 0 && mine.every(p => p.withdrawnAt)),
-        revokedThere: !live && mine.length > 0,
+        canEnrol: !pairing && h.accountPairing,
+        revokedThere: !!pairing && !live,
       };
     }),
   });
@@ -1153,13 +1163,18 @@ export const mintDeviceCode = (req: NextRequest) => handle(async () => {
 export const listDevices = (req: NextRequest) => handle(async () => {
   const account = await accountContext(req, false);
   const [devices, source] = await Promise.all([
-    prisma.appBridgeDevice.findMany({ where: { accountId: account.id }, orderBy: { createdAt: "asc" }, take: 200 }),
+    prisma.appBridgeDevice.findMany({
+      where: { accountId: account.id }, orderBy: [{ revokedAt: { sort: "desc", nulls: "first" } }, { createdAt: "desc" }, { id: "asc" }], take: 200,
+      select: { id: true, role: true, label: true, relayEnabled: true, enabled: true, connectorSpkiSha256: true,
+        createdAt: true, revokedAt: true, routeUpdatedAt: true, accountPairing: true },
+    }),
     remoteAccessSource(prisma, account.id),
   ]);
   return json({
     rollout: rolloutOn(), entitled: !!source,
     devices: devices.map(d => ({ id: d.id, role: d.role, label: d.label, relayEnabled: d.relayEnabled, enabled: d.enabled,
-      connectorSpkiSha256: d.connectorSpkiSha256, createdAt: d.createdAt, revokedAt: d.revokedAt })),
+      connectorSpkiSha256: d.connectorSpkiSha256, createdAt: d.createdAt, revokedAt: d.revokedAt,
+      ...(d.role === "host" ? { routePublishedAt: d.routeUpdatedAt ?? null, accountPairing: d.accountPairing } : {}) })),
   });
 });
 
