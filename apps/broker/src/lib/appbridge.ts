@@ -66,7 +66,11 @@ const CONNECTION_LOG_MS = 7 * 86_400_000;
 const MAX_REMOTES_PER_ACCOUNT = 3;   // phones or laptops relayed at once, per account
 const MAX_PAIRS_PER_REMOTE_HOST = 4; // one remote's live pairs to one PC: its workspace socket plus pooled HTTPS connections
 const MAX_PAIRS_PER_REMOTE = 8;      // one remote's live pairs across all its PCs (a laptop on two PCs at once)
-const MAX_PRESENCE_PER_ACCOUNT = 4;
+// Presence (S2, same-account access build contract): max(4, the account's relay-on PCs + 2). One waiting connection per
+// relay-on PC plus two spares for PCs that reconnect before the relay has released their old lease; never below the old
+// flat 4. Read in the caller's transaction (presenceCap()).
+const MIN_PRESENCE_PER_ACCOUNT = 4;
+const PRESENCE_SPARES = 2;
 // "agent" leases: a PC holding one for the account's one remote app session at a time (remote-app/rules.mjs),
 // plus a spare for a PC that reconnects before the relay has released its old lease. Its own budget: never
 // counted with, and never displacing or displaced by, the session (device) or presence caps.
@@ -114,7 +118,7 @@ export const SCOPES = {
 type Role = keyof typeof SCOPES;
 type Scope = "appbridge.device" | "appbridge.host.relay" | "appbridge.relay.presence" | "appbridge.relay.pass" | "appbridge.secrets";
 type Body = Record<string, unknown>;
-type Refusal = "rollout_off" | "not_entitled" | "relay_off" | "device_revoked" | "not_paired" | "not_found" | "session_inactive" | "support_client_pinned" | "enrol_off" | "enrol_revoked" | "already_paired";
+type Refusal = "rollout_off" | "not_entitled" | "relay_off" | "device_revoked" | "not_paired" | "not_found" | "session_inactive" | "support_client_pinned" | "enrol_off" | "enrol_revoked" | "already_paired" | "presence_capacity";
 type Purpose = "session" | "presence" | "agent" | "support" | "support-client";
 const PURPOSES: readonly string[] = ["session", "presence", "agent", "support", "support-client"];
 
@@ -419,7 +423,16 @@ async function gate(tx: Prisma.TransactionClient, b: Binding, purpose: Purpose):
   if (!pairing || pairing.withdrawnAt || pairing.remoteDeviceId !== remote.id) return { refused: "not_paired" };
   return { host, hostKey: host.connectorSpkiSha256, remote, session: null };
 }
-function refuse(r: Refusal): never { return r === "not_found" ? fail(404, "not_found") : r === "support_client_pinned" || r === "already_paired" ? fail(409, r) : fail(403, r); }
+function refuse(r: Refusal): never { return r === "not_found" ? fail(404, "not_found") : r === "support_client_pinned" || r === "already_paired" || r === "presence_capacity" ? fail(409, r) : fail(403, r); }
+
+/**
+ * The account's presence cap (S2): max(4, relay-on PCs + 2), where a relay-on PC is a live (not revoked), enabled host
+ * with its relay switch on. Read in the caller's transaction, so pass issue and redeem count the same thing.
+ */
+async function presenceCap(tx: Prisma.TransactionClient, accountId: string): Promise<number> {
+  const relayOn = await tx.appBridgeDevice.findMany({ where: { accountId, role: "host", revokedAt: null, enabled: true, relayEnabled: true }, select: { id: true } });
+  return Math.max(MIN_PRESENCE_PER_ACCOUNT, relayOn.length + PRESENCE_SPARES);
+}
 
 // ── Serializable transactions ───────────────────────────────────────────────
 
@@ -744,6 +757,12 @@ export const listRemotesForHost = (req: NextRequest) => handle(async () => {
 export const listHostsForRemote = (req: NextRequest) => handle(async () => {
   const { device } = await deviceContext(req, "appbridge.relay.pass");
   if (device.role !== "remote") fail(403, "scope");
+  // `?v=2` is a different reply shape (S1): v1 (no `v`) stays exactly as it was; any other `v` is refused.
+  const v = req.nextUrl.searchParams.get("v");
+  if (v !== null) {
+    if (v !== "2") fail(400, "invalid_request");
+    return hostsV2Reply(req, device);
+  }
   const [hosts, pairings] = await Promise.all([
     prisma.appBridgeDevice.findMany({
       where: { accountId: device.accountId, role: "host", revokedAt: null, enabled: true, relayEnabled: true,
@@ -772,6 +791,102 @@ export const listHostsForRemote = (req: NextRequest) => handle(async () => {
     }),
   });
 });
+
+// ── The PC list, v2 (S1 of the same-account access build contract) ─────────
+
+/** Why a listed PC can't be reached through the relay right now; the first that applies, in this order. */
+export type HostReason = "disabled" | "rollout_off" | "not_entitled" | "relay_off" | "no_route";
+/** One entry of GET /devices/self/hosts?v=2: exactly these members, in this order (clients parse strictly). */
+export type HostV2 = {
+  hostDeviceId: string; label: string | null; identitySpkiSha256: string | null; descriptor: string | null; lanEndpoint: string | null;
+  routeUpdatedAt: string | null; paired: boolean; enrollmentId: string | null; canEnrol: boolean; revokedThere: boolean;
+  online: boolean; reachable: boolean; reason: HostReason | null;
+};
+const HOSTS_VERSION = /^[0-9a-f]{16}$/;
+const MAX_HOSTS_WAIT_SECONDS = 25;
+// One phone's long-poll re-reads the list about this often; route tests shorten it.
+let hostsPollMs = 2000;
+/** Tests only. */
+export function _setHostsPollMs(ms: number): void { hostsPollMs = ms; }
+// Phones of one account holding a long-poll at once; past this the read is refused (429) rather than piling up.
+const MAX_HOSTS_WAITERS_PER_ACCOUNT = 20;
+const hostsWaiters = new Map<string, number>();
+
+/**
+ * Every live PC on the phone's account, reachable or not, each with why not (S1). Never another account's PC. A PC is
+ * `online` while it holds a live presence lease. `version` is the first 16 hex of the SHA-256 of the canonical `hosts`
+ * JSON, so it changes exactly when anything a phone would show changes.
+ */
+export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId">, now = new Date()): Promise<{ version: string; hosts: HostV2[] }> {
+  const [hosts, pairings, presence, source] = await Promise.all([
+    prisma.appBridgeDevice.findMany({
+      where: { accountId: device.accountId, role: "host", revokedAt: null },
+      select: { id: true, label: true, enabled: true, relayEnabled: true, identitySpkiSha256: true, routeDescriptor: true, lanEndpoint: true, routeUpdatedAt: true, accountPairing: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 50,
+    }),
+    prisma.appBridgePairing.findMany({ where: { remoteDeviceId: device.id }, select: { hostDeviceId: true, enrollmentId: true, withdrawnAt: true } }),
+    prisma.appBridgeLease.findMany({ where: { accountId: device.accountId, purpose: "presence", expiresAt: { gt: now } }, select: { hostDeviceId: true } }),
+    remoteAccessSource(prisma, device.accountId, now),
+  ]);
+  const byHost = new Map<string, (typeof pairings)[number]>();
+  for (const pairing of pairings) {
+    if (!byHost.has(pairing.hostDeviceId) || byHost.get(pairing.hostDeviceId)?.withdrawnAt) byHost.set(pairing.hostDeviceId, pairing);
+  }
+  const online = new Set(presence.map(l => l.hostDeviceId));
+  const rollout = rolloutOn();
+  const list: HostV2[] = hosts.map(h => {
+    const pairing = byHost.get(h.id);
+    const live = pairing && !pairing.withdrawnAt ? pairing : null;
+    const reason: HostReason | null = !h.enabled ? "disabled" : !rollout ? "rollout_off" : !source ? "not_entitled" : !h.relayEnabled ? "relay_off"
+      : !h.routeDescriptor || !h.identitySpkiSha256 ? "no_route" : null;
+    const reachable = reason === null;
+    return {
+      hostDeviceId: h.id, label: h.label, identitySpkiSha256: h.identitySpkiSha256 ?? null, descriptor: h.routeDescriptor ?? null, lanEndpoint: h.lanEndpoint ?? null,
+      routeUpdatedAt: h.routeUpdatedAt?.toISOString() ?? null,
+      paired: !!live, enrollmentId: live?.enrollmentId ?? null,
+      canEnrol: reachable && h.accountPairing && !pairing,
+      revokedThere: !!pairing && !live,
+      online: online.has(h.id), reachable, reason,
+    };
+  });
+  return { version: createHash("sha256").update(JSON.stringify(list)).digest("hex").slice(0, 16), hosts: list };
+}
+
+/** `wait` in whole seconds (0 to 25) and `since` (a version), both optional; anything else is 400 invalid_request. */
+function hostsWaitQuery(req: NextRequest): { waitMs: number; since: string | null } {
+  const q = req.nextUrl.searchParams;
+  const wait = q.get("wait"), since = q.get("since");
+  if (wait !== null && (!/^\d{1,2}$/.test(wait) || Number(wait) > MAX_HOSTS_WAIT_SECONDS)) fail(400, "invalid_request");
+  if (since !== null && !HOSTS_VERSION.test(since)) fail(400, "invalid_request");
+  return { waitMs: wait === null ? 0 : Number(wait) * 1000, since };
+}
+
+/**
+ * GET /devices/self/hosts?v=2[&wait=N&since=V]. With `wait` and `since`, the reply is held until the list's version
+ * differs from `since` (re-read about every 2 s) or the wait runs out, then the current list is returned either way.
+ */
+async function hostsV2Reply(req: NextRequest, device: AppBridgeDevice): Promise<NextResponse> {
+  const { waitMs, since } = hostsWaitQuery(req);
+  let view = await hostsV2(device);
+  if (waitMs > 0 && since !== null && view.version === since) {
+    const held = hostsWaiters.get(device.accountId) ?? 0;
+    if (held >= MAX_HOSTS_WAITERS_PER_ACCOUNT) fail(429, "rate_limited", 1);
+    hostsWaiters.set(device.accountId, held + 1);
+    try {
+      const deadline = Date.now() + waitMs;
+      while (view.version === since && !req.signal?.aborted) {
+        const left = deadline - Date.now();
+        if (left <= 0) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(hostsPollMs, left)));
+        view = await hostsV2(device);
+      }
+    } finally {
+      const n = (hostsWaiters.get(device.accountId) ?? 1) - 1;
+      if (n > 0) hostsWaiters.set(device.accountId, n); else hostsWaiters.delete(device.accountId);
+    }
+  }
+  return json({ version: view.version, hosts: view.hosts });
+}
 
 type BusyDevice = { deviceId: string; label: string | null; since: string };
 type Issued =
@@ -858,6 +973,12 @@ async function issuePass(req: NextRequest, purpose: Purpose): Promise<NextRespon
     const g = await gate(tx, binding, purpose);
     if ("refused" in g) return g;
     let taken: string | null = null;
+    if (purpose === "presence") {
+      // S2: a PC holding no live presence lease, on an account already at its cap, is told so here, where it can see the
+      // answer (the relay turns a redeem's 409 into a bare 429). A PC that holds one always gets its pass (a reconnect).
+      const live = await tx.appBridgeLease.findMany({ where: { accountId: binding.accountId, purpose: "presence", expiresAt: { gt: new Date() } }, select: { hostDeviceId: true } });
+      if (!live.some(l => l.hostDeviceId === device.id) && live.length >= await presenceCap(tx, binding.accountId)) return { refused: "presence_capacity" };
+    }
     if (purpose === "session") {
       const capacity = await sessionCapacity(tx, binding.accountId, device.id, takeover);
       if (!("taken" in capacity)) return capacity;
@@ -1066,10 +1187,10 @@ export const redeemPass = (req: NextRequest) => handle(async () => {
       const live = await tx.appBridgeLease.findMany({ where: { accountId: binding.accountId, purpose: "support-client", expiresAt: { gt: now } }, select: { id: true } });
       if (live.length >= MAX_SUPPORT_CLIENT_LEASES_PER_ACCOUNT) return "capacity" as const;
     } else {
-      // Presence cap: each PC keeps one waiting connection; the spares cover a PC reconnecting before
-      // the relay has released its old lease. Nothing else bounds presence leases per account.
+      // Presence cap (S2): each relay-on PC keeps one waiting connection; the spares cover a PC reconnecting before the
+      // relay has released its old lease. Pass issue answers the same cap with presence_capacity; this is its backstop.
       const live = await tx.appBridgeLease.findMany({ where: { accountId: binding.accountId, purpose: "presence", expiresAt: { gt: now } }, select: { id: true } });
-      if (live.length >= MAX_PRESENCE_PER_ACCOUNT) return "capacity" as const;
+      if (live.length >= await presenceCap(tx, binding.accountId)) return "capacity" as const;
     }
     // An agent, support or support-client lease never outlives its session.
     const leaseExpiry = g.session ? RemoteApp.agentLeaseExpiry(g.session, now, LEASE_TTL_MS) : new Date(now.getTime() + LEASE_TTL_MS);

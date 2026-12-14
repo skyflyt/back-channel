@@ -35,7 +35,7 @@ import AgentsReadiness from "./agents-readiness";
 import SecretsCard from "./secrets-card";
 import AgentsSection from "./agents-section";
 import AddDevice, { type AddChoice } from "./add-device";
-import { ROLE_NOUN, connectionGuide, deviceRoleLine, type RemoteRole } from "./remote-copy";
+import { PC_ONLY_NOTE, ROLE_NOUN, connectionStatus, deviceRoleLine, type RemoteRole } from "./remote-copy";
 
 // Where the apps are published (a public repository; the source repository is private). The page
 // links to it rather than fetching it: connect-src is 'self', and a download list that is always
@@ -101,15 +101,18 @@ function PlanCard({ billing, busy, message, demo, onOpen }: { billing: BillingSt
 }
 
 /** PCs, or Phones and laptops: the connected devices of one role, each with Revoke. */
-function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, onRevoke, note, guide }: {
+function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, onRevoke, note, guide, warn }: {
   id: string; title: string; sub: string; devices: RemoteDevice[]; revokedCount: number; empty: string; busy: string; demo: boolean; onRevoke: (d: RemoteDevice) => void; note?: string;
-  guide?: (device: RemoteDevice) => { next: string; lastAttempt?: string };
+  guide?: (device: RemoteDevice) => { next: string; ready: boolean; lastAttempt?: string };
+  /** A plain warning above the rows (D1: PCs nothing is registered to reach). */
+  warn?: string;
 }) {
   return (
     <div className="ds-card" id={id}>
       <div className="ds-cardh">{title}{devices.length ? ` (${devices.length})` : ""}</div>
       <p className="ds-cardsub">{sub}</p>
       {note && <p className="ds-fine" style={{ margin: "0 0 10px" }}>{note}</p>}
+      {warn && <p className="ds-call warn" role="status" style={{ margin: "0 0 10px", padding: "8px 12px", fontSize: 13 }}>{warn}</p>}
       {devices.length === 0 && <p className="ds-cardsub" style={{ margin: 0 }}>{empty}</p>}
       {devices.map((d) => {
         const details = guide?.(d);
@@ -118,11 +121,13 @@ function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, 
             <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
               <div className="ds-iname">{deviceName(d, "")}</div>
               <div className="ds-imeta">{deviceRoleLine(d.role, d.relayEnabled)} · registered <time dateTime={d.createdAt} title={new Date(d.createdAt).toLocaleString()}>{ago(d.createdAt)}</time></div>
-              {details && <details style={{ marginTop: 8 }}>
-                <summary className="ds-link" aria-label={`Connection guide for ${deviceName(d, "this PC")}`} style={{ cursor: "pointer", display: "list-item", width: "fit-content" }}>Connection guide</summary>
-                <p className="ds-cardsub" style={{ margin: "6px 0" }}>{details.next}</p>
+              {/* The PC's "what next" line, always shown (D1): a PC that can't be reached says why, first thing. */}
+              {details && <div style={{ marginTop: 8 }} aria-label={`What next for ${deviceName(d, "this PC")}`}>
+                <p className={details.ready ? "ds-cardsub" : "ds-call warn"} style={details.ready ? { margin: "6px 0" } : { margin: "6px 0", padding: "8px 12px", fontSize: 13 }}>
+                  <strong>{details.ready ? "Ready. " : "Not reachable yet. "}</strong>{details.next}
+                </p>
                 {details.lastAttempt && <p className="ds-fine">{details.lastAttempt}</p>}
-              </details>}
+              </div>}
             </div>
             <button className="ds-btn danger" disabled={demo || !!busy} aria-label={`Revoke ${deviceName(d, "device")}`} onClick={() => onRevoke(d)}>Revoke</button>
           </div>
@@ -352,10 +357,11 @@ export default function DevicesPage() {
             <DeviceList id="pcs" title="PCs" devices={pcs} revokedCount={revokedPcs} busy={busy} demo={demo} onRevoke={revoke}
               guide={pc => {
                 const attempt = latest.get(pc.id);
-                return { next: connectionGuide(pc, data, hasRemote), lastAttempt: attempt &&
+                return { ...connectionStatus(pc, data, hasRemote), lastAttempt: attempt &&
                   `Last relay attempt from ${deviceName(byId.get(attempt.remoteDeviceId), "a removed device")} · ${ago(attempt.at)}` };
               }}
-              sub="Computers registered to your account. Open a connection guide to see how to reach a PC from your phone or laptop."
+              sub="Computers registered to your account. Each one says whether your phones and laptops can reach it, and if not, what to do next."
+              warn={pcs.length > 0 && !hasRemote ? PC_ONLY_NOTE : undefined}
               empty="No PCs connected yet. Add → A PC gives you the code to type there."
               note={access} />
 

@@ -59,18 +59,36 @@ export function deviceRoleLine(role: RemoteRole, relayEnabled: boolean): string 
   return "Phone or laptop · reaches your PCs";
 }
 
+/**
+ * Said plainly when the account has PCs but nothing registered to reach them (D1). A PC's own registration only makes
+ * it reachable: the owner console on a laptop never lists other PCs, and the Back Channel Remote client on that laptop
+ * needs its own registration as a phone or laptop before it can see any. On 2026-12-14 that is why a healthy PC looked
+ * invisible from the owner's other devices.
+ */
+export const PC_ONLY_NOTE = "None of your devices can see these PCs yet: every device on your account is registered as a PC, and a PC's registration only lets other devices reach it. To reach your PCs, register the phone or laptop you connect from: Add → A phone or laptop. On a laptop that is also one of your PCs, that is a second registration, in the Back Channel Remote client (Internet access… → Register as a remote).";
+
 /** What the owner can check from here. Registration and a published route are configuration, not a live probe. */
 export function connectionGuide(pc: { enabled: boolean; relayEnabled: boolean; routePublishedAt?: string | null; accountPairing?: boolean },
   account: { rollout: boolean; entitled: boolean }, hasRemote: boolean): string {
-  if (!pc.enabled) return "This registration is disabled. Check the account connection on the PC.";
-  if (!account.rollout) return "The relay is switched off for this service. You can still use a local pairing on the same network.";
-  if (!account.entitled) return "Remote access is not enabled for this account. Check the account plan before trying away from home.";
-  if (!pc.relayEnabled) return "To use this PC away from home, turn on Reachable from anywhere on its Account page. On a Mac, turn on Allow internet access through the relay.";
-  if (pc.routePublishedAt === undefined) return "Open the host app on the PC to check its connection settings.";
-  if (!pc.routePublishedAt) return "The PC has not published a connection route yet. Open its host app and check the listener and relay status.";
-  if (!hasRemote) return "Use Add → A phone or laptop to register the device you want to connect from.";
-  if (pc.accountPairing === false) return "New devices need a pairing code from this PC. Already paired devices can open it from their PC list.";
-  return "On your phone or laptop, open the PC list and choose this computer. On first contact, compare its fingerprint with the one shown on the PC.";
+  return connectionStatus(pc, account, hasRemote).next;
+}
+
+/**
+ * The PC's "what next" line, and whether nothing on the account side stands in the way (ready). Shown on every PC row,
+ * not folded away (D1): a PC that can't be reached says why, first thing, in the order the checks apply.
+ */
+export function connectionStatus(pc: { enabled: boolean; relayEnabled: boolean; routePublishedAt?: string | null; accountPairing?: boolean },
+  account: { rollout: boolean; entitled: boolean }, hasRemote: boolean): { ready: boolean; next: string } {
+  const step = (next: string) => ({ ready: false, next });
+  if (!pc.enabled) return step("This registration is disabled. Check the account connection on the PC.");
+  if (!account.rollout) return step("The relay is switched off for this service. You can still use a local pairing on the same network.");
+  if (!account.entitled) return step("Remote access is not enabled for this account. Check the account plan before trying away from home.");
+  if (!pc.relayEnabled) return step("To use this PC away from home, turn on Reachable from anywhere on its Account page. On a Mac, turn on Allow internet access through the relay.");
+  if (pc.routePublishedAt === undefined) return step("Open the host app on the PC to check its connection settings.");
+  if (!pc.routePublishedAt) return step("The PC has not published a connection route yet. Open its host app and check the listener and relay status.");
+  if (!hasRemote) return step("No device can see this PC yet: your account has no phone or laptop registered to reach it. Use Add → A phone or laptop on the device you want to connect from.");
+  if (pc.accountPairing === false) return { ready: true, next: "New devices need a pairing code from this PC. Already paired devices can open it from their PC list." };
+  return { ready: true, next: "On your phone or laptop, open the PC list and choose this computer. On first contact, compare its fingerprint with the one shown on the PC." };
 }
 
 /** The fallback name of an unlabelled device, by role. */
