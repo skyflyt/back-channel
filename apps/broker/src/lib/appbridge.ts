@@ -40,13 +40,14 @@
  *   inner-TLS server pin) and the session's executor secret hash. The gate re-reads the session (allowed, running,
  *   in time), the pin and the device every time; ending the session deletes the lease. Its own budget too.
  */
-import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify as verifySignature, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySignature, type KeyObject } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import type { AppBridgeDevice, Prisma, RemoteAppSession } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { PUSH_TOKEN, pushEnabled } from "@/lib/push";
 import { noticeHostsChanged, noticeNewDevice } from "@/lib/device-notice";
 import { STEP_UP_HEADER, requireStepUp, stepUpEnforced } from "@/lib/step-up";
+import { newDeviceCode } from "@/lib/appbridge-codes";
 import { rateLimit, rateLimitPeek } from "@/lib/rate-limit";
 import { getAccountFromCookie, SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER, csrfValid } from "@/lib/auth";
 import { checkOwnerAdmin, ownerGateInput } from "@/lib/admin";
@@ -99,7 +100,7 @@ const LEASE_CALLS_PER_LEASE = 30;    // renew + release; the relay renews each l
 const MAX_BODY = 4096;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const HEX64 = /^[0-9A-F]{64}$/;
-const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+// Device codes are minted in src/lib/appbridge-codes.ts (shared with the install grant).
 const CODE = /^ABD-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ2-9]{4}$/;
 const CREDENTIAL = /^ab_[A-Za-z0-9_-]{43}$/;
 const ENROL_PASSES_PER_PAIR = 10;       // enrol passes one phone may ask for to one PC, per hour
@@ -1335,8 +1336,7 @@ export const mintDeviceCode = (req: NextRequest) => handle(async () => {
     if (typeof body.label !== "string" || /[\u0000-\u001f\u007f]/.test(body.label)) fail(400, "invalid_request");
     label = body.label.trim().slice(0, 80) || null;
   }
-  const part = () => Array.from({ length: 4 }, () => CODE_ALPHABET[randomInt(0, CODE_ALPHABET.length)]).join("");
-  const code = `ABD-${part()}-${part()}`;
+  const code = newDeviceCode();
   const expiresAt = new Date(Date.now() + CODE_TTL_MS);
   await prisma.appBridgeDeviceCode.create({ data: { codeHash: sha256Hex(code), accountId: account.id, role: body.role, label, expiresAt } });
   await prisma.accountAudit.create({ data: { accountId: account.id, eventType: "appbridge.device_code_minted", detail: { role: body.role } } }).catch(() => {});

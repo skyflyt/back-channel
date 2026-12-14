@@ -3,7 +3,11 @@ param(
     [string]$Name = "$env:COMPUTERNAME agent",
     [uri]$Broker = 'https://back-channel.app',
     [switch]$StartAtLogon,
-    [switch]$CheckPrerequisitesOnly
+    [switch]$CheckPrerequisitesOnly,
+    # Non-interactive (the AppBridge console's sign-in, same-account access S8): read the worker code from STANDARD
+    # INPUT, one line, and ask nothing. Never from the command line, an environment variable or a file. A first install
+    # takes it as its code; an existing install re-issues its key with it (rekey). No code on stdin is an error.
+    [switch]$CodeFromStdin
 )
 $ErrorActionPreference = 'Stop'
 function Assert-WorkerPathWithoutLinks([string]$Path) {
@@ -68,6 +72,19 @@ foreach ($taskEntry in $taskManifest.files) {
     Copy-Item -LiteralPath (Join-Path $taskSource $taskEntry.path) -Destination $taskDestination
 }
 $taskCli = Join-Path $taskInstall 'bin/cli.mjs'
+# The task's hidden launcher (launcher/run-hidden.js, run by wscript.exe): no console window flashes at logon.
+$taskHiddenLauncher = Join-Path $taskInstall 'launcher/run-hidden.js'
+if (!(Test-Path -LiteralPath $taskHiddenLauncher)) { throw 'The worker bundle has no hidden launcher (launcher/run-hidden.js). Use a current bundle.' }
+# -CodeFromStdin: the code is one line on standard input, read once, before anything else is asked.
+$taskStdinCode = $null
+if ($CodeFromStdin) {
+    $taskLine = [Console]::In.ReadLine()
+    if ($null -eq $taskLine -or $taskLine.Trim() -notmatch '^BCX-[A-Z0-9]{4}-[A-Z0-9]{4}$') { throw 'Expected one worker code (BCX-XXXX-XXXX) on standard input.' }
+    $taskStdinCode = New-Object Security.SecureString
+    foreach ($taskChar in $taskLine.Trim().ToCharArray()) { $taskStdinCode.AppendChar($taskChar) }
+    $taskStdinCode.MakeReadOnly()
+    $taskLine = $null
+}
 # Exchange a worker code for a key; the key is only ever in this process's environment for the one CLI call.
 function Invoke-WorkerCodeExchange([Security.SecureString]$Code) {
     $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Code)
@@ -84,8 +101,12 @@ function Invoke-WorkerCodeExchange([Security.SecureString]$Code) {
 $taskInitializedNow = $false
 if (!(Test-Path -LiteralPath (Join-Path $taskState 'config.json'))) {
     $taskInitializedNow = $true
-    Write-Host 'Create a code with "Connect a worker on a PC" on the Back Channel dashboard (Devices, Agents). Enter it here, not in an agent chat.'
-    $taskCode = Read-Host 'Worker code (BCX-...)' -AsSecureString
+    if ($taskStdinCode) {
+        $taskCode = $taskStdinCode
+    } else {
+        Write-Host 'Create a code with "Connect a worker on a PC" on the Back Channel dashboard (Devices, Agents). Enter it here, not in an agent chat.'
+        $taskCode = Read-Host 'Worker code (BCX-...)' -AsSecureString
+    }
     try {
         $env:BC_AGENT_TOKEN = Invoke-WorkerCodeExchange $taskCode
         & $taskNode $taskCli --state $taskState init --broker $Broker.AbsoluteUri.TrimEnd('/') --name $Name
@@ -113,8 +134,12 @@ if (Test-Path -LiteralPath (Join-Path $taskState 'config.json')) {
 # Re-running the installer on a worker set up before worker keys (same-account access S3): its key is a full key, which
 # could sign in to the dashboard as you. A "Connect a worker" code swaps in a worker key, and the old key revokes itself.
 if (!$taskInitializedNow) {
-    Write-Host 'To re-issue this worker''s key, create a code with "Re-issue" (or "Connect a worker on a PC") on the Back Channel dashboard and enter it here. Press Enter to keep the current key.'
-    $taskRekeyCode = Read-Host 'Worker code (BCX-..., or Enter to keep)' -AsSecureString
+    if ($taskStdinCode) {
+        $taskRekeyCode = $taskStdinCode
+    } else {
+        Write-Host 'To re-issue this worker''s key, create a code with "Re-issue" (or "Connect a worker on a PC") on the Back Channel dashboard and enter it here. Press Enter to keep the current key.'
+        $taskRekeyCode = Read-Host 'Worker code (BCX-..., or Enter to keep)' -AsSecureString
+    }
     if ($taskRekeyCode.Length -gt 0) {
         try {
             $env:BC_AGENT_TOKEN = Invoke-WorkerCodeExchange $taskRekeyCode
@@ -128,6 +153,7 @@ if (!$taskInitializedNow) {
 }
 & $taskNode $taskCli --state $taskState enroll
 if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed. The worker has not been started.' }
+# The manual launcher (run-worker.ps1) stays for starting the worker by hand; the task no longer runs PowerShell.
 # Single-quoted local literals: never interpolate peer content into a shell command.
 $taskNodeLiteral = "'" + $taskNode.Replace("'", "''") + "'"
 $taskCliLiteral = "'" + $taskCli.Replace("'", "''") + "'"
@@ -137,9 +163,14 @@ $taskStateLiteral = "'" + $taskState.Replace("'", "''") + "'"
 `$worker = Start-Process -FilePath $taskNodeLiteral -ArgumentList @('"' + $taskCliLiteral + '"', '--state', '"' + $taskStateLiteral + '"', 'run', '--parent-pid', "`$PID") -WindowStyle Hidden -Wait -PassThru
 exit `$worker.ExitCode
 "@ | Set-Content -LiteralPath $taskLauncher -Encoding UTF8
-# -ExecutionPolicy Bypass: the Windows default (Restricted) refuses -File. The launcher passes its own PID to the
-# worker (--parent-pid), so stopping the task (which ends the launcher) really stops the worker.
-$taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $taskLauncher + '"')
+# The task runs the hidden launcher with wscript.exe (a windowed program: no console flashes, as powershell.exe did).
+# It starts the worker with no window and waits; the worker watches it (--parent-pid parent), so stopping the task
+# (which ends the launcher) really stops the worker. Paths never contain a double quote, so quoting each is exact.
+foreach ($taskArgPath in @($taskHiddenLauncher, $taskNode, $taskCli, $taskState)) {
+    if ($taskArgPath.Contains('"')) { throw "Unexpected quote in a path: $taskArgPath" }
+}
+$taskWscript = Join-Path ([Environment]::SystemDirectory) 'wscript.exe'
+$taskAction = New-ScheduledTaskAction -Execute $taskWscript -Argument ('//B //NoLogo //E:JScript "' + $taskHiddenLauncher + '" "' + $taskNode + '" "' + $taskCli + '" "' + $taskState + '"')
 $taskUpdated = $false
 $taskUpdateRefused = $false
 if ($taskTask) {

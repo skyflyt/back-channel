@@ -229,6 +229,74 @@ Pushes (FCM, to remotes with a push token; nothing when `FCM_PUSH` is off) carry
 | `unlock_request` | the approved remotes, never the new one | a held phone or laptop was added. Read `GET /devices/self/unlock-requests`. |
 | `device_added` | the approved remotes, never the new one | any other new phone, laptop or worker key. Informational. |
 
+#### Sign-in: the install grant (same-account access S8, ruling 4, 2026-12-14)
+
+One sign-in in the app registers the device as everything it should be: a PC, a phone or laptop, and an agent
+worker. The sign-in uses the OAuth server Back Channel already runs, with one static first-party client. Its answer
+is not a credential. It is a handful of one-use codes, and each process redeems its own code at the exchange it
+already uses.
+
+**1. Authorize.** Open `GET https://back-channel.app/oauth/authorize?…` in the system browser (Windows: the default
+browser; Android: a Custom Tab). The query is exactly:
+
+| Parameter | Value |
+|---|---|
+| `response_type` | `code` |
+| `client_id` | `bc-remote` |
+| `redirect_uri` | `http://127.0.0.1:<port>/callback` (the app's own loopback listener on 127.0.0.1, any port; never `localhost`), or `https://back-channel.app/app/callback` (the Android App Link) |
+| `code_challenge`, `code_challenge_method` | PKCE: base64url SHA-256 of the verifier (43 characters), and `S256`. Required. |
+| `state` | Required, at most 1024 characters. Check it on the way back. |
+| `scope` | Space-separated, one or more of `appbridge.host`, `appbridge.remote`, `agent.worker`, none twice. A `device_kind` of `android` may ask only `appbridge.remote`; a `mac` only `appbridge.host`; `windows` any. |
+| `device_name` | The device's name as the person will see it: 1 to 80 characters of plain text (no control or direction-override characters; runs of spaces become one). |
+| `device_kind` | `windows`, `android` or `mac` |
+
+The page asks "Set up `<device_name>` with your Back Channel account?" with one tick-box line per scope, all ticked
+(the person can untick some). **Allow takes the passkey step-up `add_device` every time**, for every account, and
+`APPROVAL_STEP_UP=off` doesn't skip it. An account with no passkey creates one on the page first. A malformed request
+goes back to the redirect with `error` (`invalid_request`, `invalid_scope`, `unsupported_response_type`), `state` and
+`iss`. A bad client or redirect is shown on the page and never redirected. Cancel comes back with
+`error=access_denied`.
+
+**2. The callback.** `<redirect_uri>?code=<code>&state=<state>&iss=https://back-channel.app`. The code is good for two
+minutes, once.
+
+**3. Token.** `POST https://back-channel.app/api/oauth/token`, form-encoded (JSON also works), with no client
+authentication:
+
+`grant_type=authorization_code&client_id=bc-remote&redirect_uri=<the same redirect_uri>&code=<code>&code_verifier=<verifier>`
+
+The reply is `200` with exactly these members, in this order:
+
+```json
+{ "installationId": "<22 characters of base64url>", "hostCode": "ABD-XXXX-XXXX" | null, "remoteCode": "ABD-XXXX-XXXX" | null,
+  "workerCode": "BCX-XXXX-XXXX" | null, "expiresAt": "<ISO 8601, two minutes from now>" }
+```
+
+There is one code per scope the person left ticked; an unticked or unasked scope is `null`. Every failure is `400`.
+An unknown, used, expired or wrongly bound code (another client, another redirect, even another loopback port, or
+another verifier) is `{ "error": "invalid_grant" }`, and a failed attempt doesn't burn the code. An unknown client is
+`invalid_client`. The grant is not a bearer for anything. It is recorded as `appbridge.install_grant`
+`{ installationId, scopes }`, with no code and no IP.
+
+**4. Redeem**, each code by its own process, within two minutes, once:
+
+- **`hostCode`**: the PC's service, at `POST /devices/exchange` with `role: "host"`. The code is pinned to `host`, so
+  any other role is `409 wrong_role`.
+- **`remoteCode`**: the console on Windows, or the phone app, at `POST /devices/exchange` with `role: "remote"`. The
+  remote it registers **starts unlock-held** (see **Unlock held until approved**).
+- **`workerCode`**: the worker installer, at `POST /api/auth/exchange`. It reads the code from standard input only:
+  `install-dispatch-worker.ps1 -CodeFromStdin`, never from argv, an environment variable or a file. The code mints a
+  `worker`-scope key, named after the device.
+
+Every device and key these register carries `installationId` (see **Installations**). The new-device notices fire at
+each redemption, as for any code.
+
+**Android App Link.** `/.well-known/assetlinks.json` lists the release app (`dev.appbridge.android`) with both the App
+Link and the passkey relations. `ANDROID_APP_LINK_CERTS` (SHA-256 certificate fingerprints, separated by `;` or `,`)
+adds signers that may open the App Link only, such as the debug build. They never get passkey access. It is empty
+by default. When the link opens in a browser instead of the app, `/app/callback` shows a page saying to finish in
+the app.
+
 #### Device limit and takeover (Skylar, 2026-09-25)
 
 An account relays at most 3 remotes (phones or laptops) at once. The relay turns redeem's `409` into
@@ -423,6 +491,7 @@ broker never sees or stores that IP.
 | `FCM_PUSH` | `on` sends the BC Remote app a push nudge when a secret broker request changes (src/lib/push.ts, docs/secrets-epic.md §3.6), signed with the service's application default credentials: the Firebase project must be the one the Cloud Run service account belongs to. Anything else: no push; the app's long-poll still works. |
 | `APPBRIDGE_RELAY_PUBLIC_KEY` | The relay's Ed25519 public key, as base64 DER SubjectPublicKeyInfo. When it is unset or not Ed25519, the relay routes answer `503`, which the relay treats as an outage and a refusal. |
 | `APPBRIDGE_RELAY_URL` | Optional; the informational `relay` member; defaults to `wss://relay.back-channel.app/v1/connect`. |
+| `ANDROID_APP_LINK_CERTS` | Optional. SHA-256 signing-certificate fingerprints (hex, colons optional), separated by `;` (in `cloudbuild.yaml`, whose list is comma-delimited) or `,`, that may open the sign-in App Link besides the release app, such as the debug build. They get the App Link relation only, never passkeys. Empty: the release app alone. |
 
 `cloudbuild.yaml` uses `--set-env-vars`, which **replaces the whole list**. Add these to that list
 when the relay is deployed, not before. Until then the routes stay dark: `rollout_off`, and `503`
