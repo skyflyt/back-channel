@@ -102,6 +102,9 @@ before(() => {
     SESSION_COOKIE_NAME: "bc_session", CSRF_COOKIE_NAME: "bc_csrf", CSRF_HEADER: "x-bc-csrf",
     csrfValid: (h: string | null, c: string | null) => !!h && !!c && h === c,
     getAccountFromCookie: async (v: string | undefined) => tables.account.find(a => a.cookie === v) ?? null,
+    // The install grant (S8) mints its worker code with these; only its device codes are redeemed here.
+    generateExchangeCode: () => `BCX-${randomBytes(4).toString("hex").toUpperCase()}`,
+    hashToken: (raw: string) => createHash("sha256").update(raw).digest("hex"),
   } });
 });
 function reset() {
@@ -2201,4 +2204,28 @@ test("S7: every new device writes account.new_device (no IP, no key) and nudges;
   assert.equal((await (await routes.device()).DELETE(req("DELETE", undefined, cookie("a")), params({ id: host.deviceId }))).status, 204);
   assert.deepEqual(sent.map(s => s.kind), ["hosts_changed"], "a PC removed nudges the phones");
   (await import("@/lib/push"))._setSender(null);
+});
+
+// ── S8: an install grant's device codes, redeemed at the unchanged exchange ──
+test("S8: install grant codes are role-pinned, single-use and live two minutes; both carry the installation; the remote starts held", async () => {
+  const { issueInstallGrant } = await import("@/lib/install-grant");
+  const g = await issueInstallGrant({ accountId: "acct-a", scopes: ["appbridge.host", "appbridge.remote"], deviceName: "Shop PC", now: new Date() });
+  assert.equal(g.workerCode, null);
+  const ex = async (code: string, role: "host" | "remote") => {
+    const key = newKey();
+    return (await routes.exchange()).POST(req("POST", { code, role, connectorSpki: key.spki, proof: key.sign(`appbridge-device-exchange-v1:${code}`) }));
+  };
+  let r = await ex(g.hostCode!, "remote"); assert.equal(r.status, 409); assert.equal((await r.json()).error, "wrong_role");
+  r = await ex(g.remoteCode!, "host"); assert.equal(r.status, 409); assert.equal((await r.json()).error, "wrong_role");
+  r = await ex(g.hostCode!, "host"); assert.equal(r.status, 200);
+  const hostId = (await r.json()).deviceId; const host = tables.device.find((d: any) => d.id === hostId);
+  assert.deepEqual([host.role, host.label, host.installationId, host.unlockApprovedAt instanceof Date], ["host", "Shop PC", g.installationId, true]);
+  assert.equal((await ex(g.hostCode!, "host")).status, 410, "single-use");
+  r = await ex(g.remoteCode!, "remote"); assert.equal(r.status, 200);
+  const remoteId = (await r.json()).deviceId; const remote = tables.device.find((d: any) => d.id === remoteId);
+  assert.deepEqual([remote.role, remote.installationId, remote.unlockApprovedAt], ["remote", g.installationId, null], "held until approved (S5)");
+  assert.deepEqual(tables.accountAudit.filter((a: any) => a.eventType === "account.new_device").map((a: any) => a.detail.held), [false, true]);
+  // Two minutes, then gone.
+  const late = await issueInstallGrant({ accountId: "acct-a", scopes: ["appbridge.remote"], deviceName: "Laptop", now: new Date(Date.now() - 121_000) });
+  assert.equal((await ex(late.remoteCode!, "remote")).status, 410);
 });

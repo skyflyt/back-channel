@@ -16,17 +16,48 @@ export const ANDROID_APPS: readonly { packageName: string; certSha256: string }[
 
 const colonHex = (hex: string) => hex.toUpperCase().match(/../g)!.join(":");
 
+/** The package the App Link opens. The debug build has the same applicationId (appbridge src/android/app/build.gradle.kts). */
+export const APP_LINK_PACKAGE = "dev.appbridge.android";
+
+/**
+ * More signing certificates that may open https://back-channel.app/app/callback, the Back Channel Remote sign-in's
+ * App Link (same-account access S8), from ANDROID_APP_LINK_CERTS: SHA-256 certificate fingerprints, separated by ";"
+ * or "," (hex, colons optional). For the debug build's signer. They get the App Link relation only, never
+ * get_login_creds: a debuggable build must not use back-channel.app passkeys (ruled 2026-10-20). The release
+ * signer above has both already. Unset or empty: none. A malformed entry is skipped, never served.
+ */
+export function appLinkCerts(env: string | undefined = process.env.ANDROID_APP_LINK_CERTS): string[] {
+  const pinned = new Set(ANDROID_APPS.map((a) => a.certSha256));
+  const out: string[] = [];
+  for (const raw of (env ?? "").split(/[;,]/)) {
+    const hex = raw.trim().replace(/:/g, "").toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(hex) && !pinned.has(hex) && !out.includes(hex)) out.push(hex);
+  }
+  return out;
+}
+
 /** The origins a WebAuthn assertion from one of these apps carries. */
 export function androidOrigins(): string[] {
   return [...new Set(ANDROID_APPS.map((a) => `android:apk-key-hash:${Buffer.from(a.certSha256, "hex").toString("base64url")}`))];
 }
 
-/** The Digital Asset Links statement: these apps share back-channel.app's sign-in credentials (passkeys). */
-export function assetLinks() {
-  return ANDROID_APPS.map((a) => ({
-    // Both, as Google's passkey guide for Android apps lists: Play Services refused get_login_creds alone on the
-    // phone ("[50152] RP ID cannot be validated", 2026-10-20) though the Digital Asset Links API said linked.
-    relation: ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
-    target: { namespace: "android_app", package_name: a.packageName, sha256_cert_fingerprints: [colonHex(a.certSha256)] },
-  }));
+/**
+ * The Digital Asset Links statement: these apps share back-channel.app's sign-in credentials (passkeys) and open its
+ * App Links (the S8 sign-in's https://back-channel.app/app/callback). Extra App Link signers (appLinkCerts) get the
+ * App Link relation alone.
+ */
+export function assetLinks(env: string | undefined = process.env.ANDROID_APP_LINK_CERTS) {
+  const extra = appLinkCerts(env);
+  return [
+    ...ANDROID_APPS.map((a) => ({
+      // Both, as Google's passkey guide for Android apps lists: Play Services refused get_login_creds alone on the
+      // phone ("[50152] RP ID cannot be validated", 2026-10-20) though the Digital Asset Links API said linked.
+      relation: ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
+      target: { namespace: "android_app", package_name: a.packageName, sha256_cert_fingerprints: [colonHex(a.certSha256)] },
+    })),
+    ...(extra.length ? [{
+      relation: ["delegate_permission/common.handle_all_urls"],
+      target: { namespace: "android_app", package_name: APP_LINK_PACKAGE, sha256_cert_fingerprints: extra.map(colonHex) },
+    }] : []),
+  ];
 }

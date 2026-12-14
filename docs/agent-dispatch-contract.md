@@ -104,6 +104,11 @@ enter it. The installer redeems it and runs `back-channel-worker rekey`, which e
 identity keys, saves it, then revokes the old key with the old key (`DELETE /api/agents/self`). The worker's agent id
 changes, so a peer that pinned the old id runs `trust` again; its keys do not change.
 
+The AppBridge sign-in (S8) installs the worker without asking anything. Its install grant's `workerCode` is passed to
+`install-dispatch-worker.ps1 -CodeFromStdin` on standard input only, never on the command line, in an environment
+variable or in a file. The `BackChannel-Worker` task runs the bundle's hidden launcher (`launcher/run-hidden.js`
+under `wscript.exe`), not `powershell.exe`, so no console window flashes.
+
 ## The `remote-app` profile
 
 A payload with `profile: "remote-app"` hands an approved remote app session to the worker on that PC

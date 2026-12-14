@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PasskeyError, addPasskey, loadPasskeys, sendWithStepUp } from "../../account/passkey-client";
 
 /**
  * /oauth/authorize — the consent screen an MCP client (Claude, ChatGPT, a CLI)
@@ -15,14 +16,26 @@ import { useCallback, useEffect, useRef, useState } from "react";
  *  - The app's name is supplied by the app. It is shown as a label, next to
  *    the one thing the app cannot fake: the address the approval goes to.
  *  - An unrecognized destination gets a warning, not a quiet hostname.
+ *
+ * Back Channel Remote (the AppBridge apps' own sign-in, client_id bc-remote; same-account access S8) gets its own
+ * variant: "Set up <device> with your Back Channel account?", one tick-box line per scope it asked for, and Allow,
+ * which ALWAYS takes the passkey step-up add_device (ruling 4). An account without a passkey adds one here first.
  */
 
 type Destination = { kind: "known" | "loopback" | "unknown" | "invalid"; host: string; label: string };
+type InstallScope = "appbridge.host" | "appbridge.remote" | "agent.worker";
+type Install = { device_name: string; device_kind: "windows" | "android" | "mac"; scopes: InstallScope[] };
+const SCOPE_LINE: Record<InstallScope, string> = {
+  "appbridge.host": "Reach this PC from your phones and laptops",
+  "appbridge.remote": "Reach your PCs from this device",
+  "agent.worker": "Let your agents run work on this PC (with a worker key, which can't sign in to your dashboard)",
+};
+const KIND_LABEL: Record<Install["device_kind"], string> = { windows: "Windows PC", android: "Android phone", mac: "Mac" };
 type View =
   | { status: "loading" }
   | { status: "invalid"; message: string }
   | { status: "leaving" }
-  | { status: "consent"; client_name: string; destination: Destination; signed_in: boolean; handle: string | null; verified: boolean | null };
+  | { status: "consent"; client_name: string; destination: Destination; signed_in: boolean; handle: string | null; verified: boolean | null; install?: Install };
 
 const csrf = () => (typeof document !== "undefined" ? (document.cookie.match(/(?:^|; )bc_csrf=([^;]+)/)?.[1] ?? "") : "");
 
@@ -32,6 +45,8 @@ export default function AuthorizePage() {
   const [linkSent, setLinkSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  // Back Channel Remote: the lines still ticked (all, to start).
+  const [ticked, setTicked] = useState<InstallScope[] | null>(null);
   const query = useRef("");
 
   const leave = (to: string) => {
@@ -45,7 +60,10 @@ export default function AuthorizePage() {
       const data = await r.json();
       if (data.status === "redirect") return leave(data.redirect_to);
       if (data.status === "invalid") return setView({ status: "invalid", message: data.message });
-      if (data.status === "consent") return setView(data);
+      if (data.status === "consent") {
+        if (data.install) setTicked((t) => t ?? data.install.scopes);
+        return setView(data);
+      }
       setView({ status: "invalid", message: "Something went wrong loading this request. Start again from the app you were connecting." });
     } catch {
       setView({ status: "invalid", message: "Couldn't reach Back Channel. Check your connection and reload this page." });
@@ -79,6 +97,30 @@ export default function AuthorizePage() {
     setBusy(false);
   };
 
+  // Back Channel Remote's Allow: a passkey first if the account has none, then the add_device step-up, always.
+  const allowInstall = async () => {
+    if (view.status !== "consent" || !view.install || !ticked?.length) return;
+    setBusy(true); setErr("");
+    try {
+      const keys = await loadPasskeys();
+      if (!keys) { setBusy(false); return void load(); }
+      if (keys.passkeys.length === 0) await addPasskey("");
+      const params = Object.fromEntries(new URLSearchParams(query.current));
+      const r = await sendWithStepUp("add_device", null, (h) => fetch("/api/oauth/consent", {
+        method: "POST", credentials: "include",
+        headers: { "content-type": "application/json", "x-bc-csrf": csrf(), ...h },
+        body: JSON.stringify({ params, decision: "approve", handle: view.handle, scopes: ticked }),
+      }), "needed");
+      if (r.ok && r.body.status === "redirect" && typeof r.body.redirect_to === "string") return leave(r.body.redirect_to);
+      if (r.body.status === "invalid" && typeof r.body.message === "string") { setView({ status: "invalid", message: r.body.message }); setBusy(false); return; }
+      if (r.status === 401 || r.body.error === "account_changed") { setBusy(false); if (typeof r.body.message === "string") setErr(r.body.message); return void load(); }
+      setErr(r.message ?? "That didn't go through. Reload this page and try again.");
+    } catch (e) {
+      setErr(e instanceof PasskeyError ? e.message : "Couldn't reach Back Channel. Try again.");
+    }
+    setBusy(false);
+  };
+
   const decide = async (decision: "approve" | "deny") => {
     setBusy(true); setErr("");
     try {
@@ -105,6 +147,23 @@ export default function AuthorizePage() {
     setBusy(false);
   };
 
+  // Signed out: an emailed sign-in link, opened in this browser; the page continues on its own (both variants).
+  const signIn = !linkSent ? (
+    <>
+      <p style={s.lead}>Sign in first. Enter your email and we&apos;ll send you a sign-in link. No account yet? <a href="/signup" target="_blank" rel="noopener" style={s.link}>Create one</a>, then come back to this tab.</p>
+      <div style={s.row}>
+        <input type="email" value={email} placeholder="you@company.com" aria-label="Email"
+          onChange={(e) => setEmail(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !busy && sendLink()} style={s.input} />
+        <button onClick={sendLink} disabled={busy} style={{ ...s.btn, opacity: busy ? 0.6 : 1 }}>{busy ? "Sending…" : "Send link"}</button>
+      </div>
+    </>
+  ) : (
+    <>
+      <p style={s.lead}>📬 Check your email. If <strong>{email}</strong> has a Back Channel account, a sign-in link is on its way. Open it in this browser, then come back to this tab — it continues on its own.</p>
+      <p style={s.muted}>Didn&apos;t get it? Check spam, or <button style={s.linkBtn} onClick={() => setLinkSent(false)}>try again</button>.</p>
+    </>
+  );
+
   return (
     <main style={s.page}>
       <div style={s.wrap}>
@@ -120,7 +179,48 @@ export default function AuthorizePage() {
             </>
           )}
 
-          {view.status === "consent" && (
+          {view.status === "consent" && view.install && (
+            <>
+              <h2 style={s.h2}>Set up {view.install.device_name} with your Back Channel account?</h2>
+              <dl style={s.facts}>
+                <dt style={s.dt}>Device</dt>
+                <dd style={s.dd}>{view.install.device_name} <span style={s.aside}>({KIND_LABEL[view.install.device_kind]}, the name it gave)</span></dd>
+                <dt style={s.dt}>App</dt>
+                <dd style={s.dd}>{view.client_name}</dd>
+                <dt style={s.dt}>Sends you to</dt>
+                <dd style={s.dd}>{view.destination.label} <span style={s.aside}>({view.destination.host})</span></dd>
+              </dl>
+              {!view.signed_in ? (
+                signIn
+              ) : view.verified === false ? (
+                <p style={s.lead}>You&apos;re signed in as <strong>{view.handle}</strong>, but your email isn&apos;t verified yet. Finish verifying from the link we emailed you, then sign in from the app again.</p>
+              ) : (
+                <>
+                  <p style={s.lead}>Signed in as <strong>{view.handle}</strong>. Untick anything you don&apos;t want this device to do.</p>
+                  <div style={{ display: "grid", gap: 10, margin: "0 0 18px" }}>
+                    {view.install.scopes.map((sc) => (
+                      <label key={sc} style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: 15, color: "#0f172a", lineHeight: 1.45 }}>
+                        <input type="checkbox" checked={!!ticked?.includes(sc)} disabled={busy}
+                          onChange={(e) => setTicked((t) => { const cur = t ?? []; return e.target.checked ? [...cur.filter((x) => x !== sc), sc] : cur.filter((x) => x !== sc); })} />
+                        <span>{SCOPE_LINE[sc]}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p style={s.muted}>You&apos;ll confirm with your passkey (Windows Hello, your phone or a security key). If your account has none yet, you&apos;ll create one first. Agents can&apos;t do this step, so adding a device stays yours.</p>
+                  <div style={{ ...s.row, marginTop: 18 }}>
+                    <button onClick={allowInstall} disabled={busy || !ticked?.length} style={{ ...s.btn, opacity: busy || !ticked?.length ? 0.6 : 1 }}>{busy ? "Working…" : "Allow"}</button>
+                    <button onClick={() => decide("deny")} disabled={busy} style={s.btnQuiet}>Cancel</button>
+                  </div>
+                </>
+              )}
+              {!view.signed_in && (
+                <p style={s.muted}><button style={s.linkBtn} onClick={() => decide("deny")} disabled={busy}>Cancel and go back</button></p>
+              )}
+              {err && <p style={s.err} role="alert">{err}</p>}
+            </>
+          )}
+
+          {view.status === "consent" && !view.install && (
             <>
               <h2 style={s.h2}>Connect an app to your Back Channel account?</h2>
               <dl style={s.facts}>
@@ -141,21 +241,7 @@ export default function AuthorizePage() {
               )}
 
               {!view.signed_in ? (
-                !linkSent ? (
-                  <>
-                    <p style={s.lead}>Sign in first. Enter your email and we&apos;ll send you a sign-in link. No account yet? <a href="/signup" target="_blank" rel="noopener" style={s.link}>Create one</a>, then come back to this tab.</p>
-                    <div style={s.row}>
-                      <input type="email" value={email} placeholder="you@company.com" aria-label="Email"
-                        onChange={(e) => setEmail(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !busy && sendLink()} style={s.input} />
-                      <button onClick={sendLink} disabled={busy} style={{ ...s.btn, opacity: busy ? 0.6 : 1 }}>{busy ? "Sending…" : "Send link"}</button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <p style={s.lead}>📬 Check your email. If <strong>{email}</strong> has a Back Channel account, a sign-in link is on its way. Open it in this browser, then come back to this tab — it continues on its own.</p>
-                    <p style={s.muted}>Didn&apos;t get it? Check spam, or <button style={s.linkBtn} onClick={() => setLinkSent(false)}>try again</button>.</p>
-                  </>
-                )
+                signIn
               ) : view.verified === false ? (
                 <p style={s.lead}>You&apos;re signed in as <strong>{view.handle}</strong>, but your email isn&apos;t verified yet. Finish verifying from the link we emailed you, then connect again.</p>
               ) : (

@@ -59,6 +59,39 @@ try{
  const remote={...(await remoteRes.json()) as {deviceId:string;credential:string},key:remoteKey};
  console.log('PASS: a device code raced by four exchanges registers exactly one device');
 
+ // S8, the install grant: its OAuth code redeemed four times at once mints exactly one grant; its codes carry the
+ // installation into the real columns; each is redeemed exactly once under contention; the remote starts held.
+ {
+  const {oauthCodeKey,INSTALL_CODE_PURPOSE}=await import('../src/lib/oauth.mjs');
+  const {POST:tokenPost}=await import('../src/app/api/oauth/token/route.ts');
+  const {POST:exchangePost}=await import('../src/app/api/auth/exchange/route.ts');
+  const verifier=randomBytes(48).toString('base64url'),challenge=createHash('sha256').update(verifier).digest('base64url');
+  const loopback='http://127.0.0.1:53127/callback',oauthCode=randomBytes(32).toString('base64url');
+  await prisma.exchangeCode.create({data:{codeHash:oauthCodeKey({code:oauthCode,clientId:'bc-remote',redirectUri:loopback,codeChallenge:challenge}),accountId:account.id,
+   purpose:INSTALL_CODE_PURPOSE,agentName:'Integration PC',runtimeType:'other',scope:'appbridge.host appbridge.remote agent.worker',expiresAt:new Date(Date.now()+120_000)}});
+  const tokenCall=()=>tokenPost(new NextRequest('https://back-channel.app/api/oauth/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({grant_type:'authorization_code',client_id:'bc-remote',redirect_uri:loopback,code_verifier:verifier,code:oauthCode}).toString()}));
+  const granted=await together(4,()=>tokenCall());
+  assert.deepEqual(statuses(granted),[200,400,400,400]);
+  const grant=await granted.find(r=>r.status===200)!.json() as {installationId:string;hostCode:string;remoteCode:string;workerCode:string;expiresAt:string};
+  assert.deepEqual(Object.keys(grant),['installationId','hostCode','remoteCode','workerCode','expiresAt']);
+  assert.equal(await prisma.appBridgeDeviceCode.count({where:{accountId:account.id,installationId:grant.installationId}}),2,'exactly one grant: one host and one remote code');
+  assert.equal((await exchange(grant.hostCode,'remote',p256())).status,409,'role-pinned');
+  const remotes=await Promise.all([p256(),p256(),p256(),p256()].map(k=>exchange(grant.remoteCode,'remote',k)));
+  assert.deepEqual(statuses(remotes),[200,410,410,410]);
+  const held=await prisma.appBridgeDevice.findUniqueOrThrow({where:{id:((await remotes.find(r=>r.status===200)!.json()) as {deviceId:string}).deviceId}});
+  assert.equal(held.installationId,grant.installationId);
+  assert.equal(held.unlockApprovedAt,null,'an install grant remote starts held');
+  const workers=await together(4,()=>exchangePost(new NextRequest('https://back-channel.app/api/auth/exchange',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:grant.workerCode})})));
+  assert.deepEqual(statuses(workers),[200,410,410,410]);
+  const workerKeys=await prisma.agentToken.findMany({where:{accountId:account.id,installationId:grant.installationId}});
+  assert.deepEqual(workerKeys.map(k=>k.scope),['worker'],'one worker key, worker scope, carrying the installation');
+  // The held remote is not on this script's other counts: revoke it so the caps below see the devices they expect.
+  await prisma.appBridgeDevice.update({where:{id:held.id},data:{revokedAt:new Date(),enabled:false}});
+  await prisma.appBridgeCredential.updateMany({where:{deviceId:held.id},data:{revokedAt:new Date()}});
+  console.log('PASS: an install grant is minted once under contention; its role-pinned codes each register exactly once, the remote held, the worker key worker-scoped');
+ }
+
  assert.equal((await ab.setRelay(call('PUT','/hosts/self/relay',host.credential,{enabled:true}))).status,200);
  // The host re-sends its attestation while the first is in flight: a unique race on one pairing row.
  assert.deepEqual(statuses(await together(4,()=>ab.attestPairing(call('PUT','/hosts/self/pairings/enr-1',host.credential,{remoteDeviceId:remote.deviceId}),'enr-1'))),[204,204,204,204]);

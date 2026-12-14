@@ -30,6 +30,11 @@
  *                     POST /api/appbridge/v1/account/devices/{id}/approve-unlock); target: that device's id (22 characters
  *                     of base64url, kept exactly as it is: device ids are case-sensitive). ALWAYS needs a passkey, like
  *                     grant_vault: with APPROVAL_STEP_UP=off the approval is refused (approve from an approved device instead).
+ *   add_device        approving a Back Channel Remote sign-in on /oauth/authorize (same-account access S8, ruling 4): the
+ *                     install grant that registers this device as a PC, a phone or laptop and an agent worker; no
+ *                     target. ALWAYS required, for every account: APPROVAL_STEP_UP=off does not skip it (the grant is
+ *                     checked all the same, see ALWAYS_STEP_UP), and an account with no passkey adds one on that page
+ *                     first (the first passkey needs no step-up).
  * Denying, stopping and cancelling are never gated: refusing stays one click. Agent (bearer) routes are unchanged.
  *
  * The grant: POST /api/account/passkeys/step-up/verify (src/lib/passkeys.ts) answers a verified ceremony with a random
@@ -48,7 +53,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 
 export const STEP_UP_HEADER = "x-bc-step-up";
-export const STEP_UP_ACTIONS = ["approve_session", "resume_session", "approve_support", "connect_agent", "manage_passkeys", "approve_secret", "secret_broker_admin", "grant_vault", "approve_unlock"] as const;
+export const STEP_UP_ACTIONS = ["approve_session", "resume_session", "approve_support", "connect_agent", "manage_passkeys", "approve_secret", "secret_broker_admin", "grant_vault", "approve_unlock", "add_device"] as const;
 export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
 /** A ceremony (the WebAuthn prompt) may take this long; the browser's own timeout is 60 seconds. */
 export const CEREMONY_TTL_MS = 5 * 60_000;
@@ -60,6 +65,9 @@ const GRANT_SHAPE = /^bcsu_[A-Za-z0-9_-]{43}$/;
 const TARGET_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** An AppBridge device id (approve_unlock's target): 22 characters of base64url, case-sensitive. */
 const DEVICE_TARGET_SHAPE = /^[A-Za-z0-9_-]{22}$/;
+
+/** Actions APPROVAL_STEP_UP=off never waves through: requireStepUp checks their grant whatever the switch says. */
+export const ALWAYS_STEP_UP: ReadonlySet<StepUpAction> = new Set<StepUpAction>(["add_device"]);
 
 /** False only when APPROVAL_STEP_UP is "off" (any case). Unset, or anything else, enforces. */
 export function stepUpEnforced(): boolean {
@@ -120,7 +128,7 @@ export async function requireStepUp(
   db: Db,
   q: { accountId: string; action: StepUpAction; targetId?: string | null; grant: string | null | undefined; now: Date },
 ): Promise<StepUpRefusal | null> {
-  if (!stepUpEnforced()) return null;
+  if (!stepUpEnforced() && !ALWAYS_STEP_UP.has(q.action)) return null;
   if ((await db.accountPasskey.count({ where: { accountId: q.accountId } })) === 0) return PASSKEY_REQUIRED;
   const grant = typeof q.grant === "string" ? q.grant.trim() : "";
   if (!grant) return CONFIRM;
