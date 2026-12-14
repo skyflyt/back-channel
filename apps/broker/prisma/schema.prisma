@@ -124,7 +124,10 @@ model AgentToken {
   createdAt   DateTime    @default(now())
   lastUsedAt  DateTime?                        // touched (throttled) on each authed request
   revokedAt   DateTime?                        // set on revoke; auth requires revokedAt IS NULL
-  scope       String      @default("full")     // "full" | "connector" (minted by OAuth: no dashboard sign-in, no dispatch) — src/lib/agent-scope.ts
+  scope       String      @default("full")     // "full" | "connector" (minted by OAuth: no dashboard sign-in, no dispatch) | "worker" (a PC's worker: the worker CLI's routes only) — src/lib/agent-scope.ts
+  // The app installation this key was minted for (same-account access S4): a 22-char id the install grant carries.
+  // Null for every key minted by a code, the dashboard or OAuth.
+  installationId String?
   dispatchName String?
   dispatchEncryptionKey String?
   dispatchSigningKey String?
@@ -178,6 +181,8 @@ model ExchangeCode {
   purpose     String      @default("exchange")
   agentName   String?                    // names the AgentToken minted on redemption
   runtimeType RuntimeType  @default(other)
+  scope       String      @default("full") // the scope of the key it mints: "full", or "worker" for a "Connect a worker" code (S3)
+  installationId String?                 // passed to the AgentToken it mints (S4)
   createdAt   DateTime    @default(now())
   expiresAt   DateTime                   // createdAt + 60s
   usedAt      DateTime?
@@ -567,15 +572,37 @@ model AppBridgeDevice {
   lanEndpoint         String?
   routeUpdatedAt      DateTime?
   accountPairing      Boolean               @default(false)
+  // The app installation this device belongs to (same-account access S4): a 22-char id, from the device code that
+  // registered it. A PC's block (a withdrawn pairing) on any remote of an installation holds for all its remotes there.
+  installationId      String?
+  // Remotes: when unlock was approved for this device (S5). Null is held: the device is everything but unlock at an
+  // account-enrolled PC until a device already approved, or the dashboard with a passkey, approves it. Every remote
+  // registered before this column, and every remote registered by a code without an installation, is approved at
+  // registration. Hosts: set at registration; unused.
+  unlockApprovedAt    DateTime?
   createdAt           DateTime              @default(now())
   revokedAt           DateTime?
   account             Account               @relation(fields: [accountId], references: [id], onDelete: Cascade)
   credentials         AppBridgeCredential[]
+  pinHistory          AppBridgePinHistory[]
   hostPairings        AppBridgePairing[]    @relation("AppBridgePairingHost")
   remotePairings      AppBridgePairing[]    @relation("AppBridgePairingRemote")
 
   @@index([accountId])
   @@index([connectorSpkiSha256])
+  @@index([installationId])
+}
+
+// A PC's identity pin over time (same-account access S6): one row per distinct identitySpkiSha256 a host published,
+// appended when a publish's pin differs from the last one. Append-only; ends with the host.
+model AppBridgePinHistory {
+  id                 String          @id @default(uuid())
+  hostDeviceId       String
+  identitySpkiSha256 String
+  firstSeenAt        DateTime        @default(now())
+  host               AppBridgeDevice @relation(fields: [hostDeviceId], references: [id], onDelete: Cascade)
+
+  @@index([hostDeviceId, firstSeenAt])
 }
 
 // A device's bearer credential (ab_ prefix). Only its SHA-256 is stored.
@@ -601,6 +628,7 @@ model AppBridgeDeviceCode {
   accountId String
   role      String // "host" | "remote" pins the role; "any" lets the redeeming app claim it
   label     String?
+  installationId String? // passed to the device it registers (S4); a code that carries one registers a held remote (S5)
   createdAt DateTime  @default(now())
   expiresAt DateTime
   usedAt    DateTime?

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAccountFromAuth } from "@/lib/auth";
+import { getAuthContext } from "@/lib/auth";
+import { hasWorkerScope } from "@/lib/agent-scope";
 import { waitForInbox, MAX_WAIT_MS, TooManyWaitersError } from "@/lib/inbox-bus";
 // Side effect: registers the shared pendingCounter with inbox-bus (one
 // definition of "pending", shared with /api/inbox/events - see that module).
@@ -25,7 +26,9 @@ export const maxDuration = 330;
  * Response: { pending_count, since, timestamp, kinds?, waited_seconds, inbox_check: { enabled, minutes, cron, schtasks } }
  */
 export async function GET(req: NextRequest) {
-  const account = await getAccountFromAuth(req.headers.get("authorization"));
+  // A full key, or a PC's worker key: the worker's inbox long-poll (packages/worker/src/lists.mjs) calls this (S3).
+  const ctx = await getAuthContext(req.headers.get("authorization"));
+  const account = ctx && hasWorkerScope(ctx) ? ctx.account : null;
   if (!account) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
 
   const url = new URL(req.url);

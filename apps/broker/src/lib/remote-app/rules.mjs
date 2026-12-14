@@ -380,7 +380,8 @@ export function agentsAdmit(session, agents) {
   const wanted = new Set([session.agentTokenId, executorOf(session)]);
   for (const id of wanted) {
     const a = agents.find((x) => x.id === id);
-    if (!a || a.accountId !== session.accountId || a.revokedAt || a.scope !== "full") return false;
+    // The agent that asked holds a full key (only a full key starts a session); the one driving may be the PC's worker key.
+    if (!a || a.accountId !== session.accountId || a.revokedAt || (a.scope !== "full" && !(a.scope === "worker" && id === executorOf(session) && id !== session.agentTokenId))) return false;
   }
   return true;
 }

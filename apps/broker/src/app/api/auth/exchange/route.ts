@@ -3,6 +3,8 @@ import { prisma } from "@/lib/db";
 import { hashToken, generateApiKey } from "@/lib/auth";
 import { rateLimit, clientIp } from "@/lib/rate-limit";
 import { seedWelcomeIfFirstConnect } from "@/lib/onboarding";
+import { AGENT_SCOPE_FULL, AGENT_SCOPE_WORKER } from "@/lib/agent-scope";
+import { noticeNewDevice } from "@/lib/device-notice";
 
 export const runtime = "nodejs";
 
@@ -39,6 +41,9 @@ export async function POST(req: NextRequest) {
   if (row.purpose !== "exchange") return gone();
   if (row.usedAt) return gone();                            // already spent
   if (row.expiresAt.getTime() < Date.now()) return gone();  // expired
+  // The key's scope is the code's (S3): "full", or "worker" for a "Connect a worker" code. Anything else mints nothing.
+  const scope = row.scope ?? AGENT_SCOPE_FULL;
+  if (scope !== AGENT_SCOPE_FULL && scope !== AGENT_SCOPE_WORKER) return gone();
 
   // Atomic single-use claim — first POST to flip usedAt wins (guards a race).
   const claim = await prisma.exchangeCode.updateMany({ where: { codeHash: row.codeHash, usedAt: null }, data: { usedAt: new Date() } });
@@ -49,8 +54,10 @@ export async function POST(req: NextRequest) {
   const priorAgentCount = await prisma.agentToken.count({ where: { accountId: row.accountId } });
   const apiKey = generateApiKey();
   const agent = await prisma.agentToken.create({
-    data: { accountId: row.accountId, keyHash: hashToken(apiKey), name: row.agentName ?? "New agent", runtimeType: row.runtimeType },
+    data: { accountId: row.accountId, keyHash: hashToken(apiKey), name: row.agentName ?? "New agent", runtimeType: row.runtimeType, scope, installationId: row.installationId ?? null },
   });
+  // A worker key is a new credential on a PC (S7): email, push and an audit row, without the IP or the key.
+  if (scope === AGENT_SCOPE_WORKER) await noticeNewDevice(row.accountId, { what: "worker", id: agent.id, label: agent.name, held: false, at: new Date() });
 
   // Audit the consumption with the requesting IP + the agent it provisioned — never the key.
   await prisma.accountAudit.create({ data: { accountId: row.accountId, eventType: "key.exchange_consumed", detail: { ip, agent_token_id: agent.id, agent_name: agent.name } } }).catch(() => {});

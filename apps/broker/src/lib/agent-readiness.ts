@@ -16,7 +16,7 @@ import { prisma } from "@/lib/db";
 // Namespace imports (see remote-app.ts): route tests replace these modules with only some exports.
 import * as auth from "@/lib/auth";
 import * as limits from "@/lib/rate-limit";
-import { hasFullScope } from "@/lib/agent-scope";
+import { WORKER_CAPABLE_SCOPES, hasWorkerScope } from "@/lib/agent-scope";
 import { RemoteRuleError } from "@/lib/remote-app/rules.mjs";
 import { MAX_REPORT_BYTES, parseReadiness } from "@/lib/remote-app/readiness.mjs";
 
@@ -45,8 +45,8 @@ export async function putReadiness(req: NextRequest): Promise<NextResponse> {
     const ctx = await auth.getAuthContext(req.headers.get("authorization"));
     if (!ctx) return refuse(401, "unauthorized", "Readiness is reported by the Back Channel worker, with its own agent key.");
     if (!ctx.agentTokenId) return refuse(401, "agent_key_required", "Readiness is reported with a per-agent key.");
-    if (!hasFullScope(ctx)) {
-      return refuse(403, "not_available_to_connectors", "Readiness is reported by the worker on a PC, with a full agent key. A hosted connector (claude.ai, ChatGPT) has no PC to report on.");
+    if (!hasWorkerScope(ctx)) {
+      return refuse(403, "not_available_to_connectors", "Readiness is reported by the worker on a PC, with its worker key. A hosted connector (claude.ai, ChatGPT) has no PC to report on.");
     }
     const agentId = ctx.agentTokenId;
     const limit = limits.rateLimit("agent-readiness", agentId, 120, 60_000);
@@ -63,7 +63,7 @@ export async function putReadiness(req: NextRequest): Promise<NextResponse> {
     const now = new Date();
     // Only its own live row: a key revoked since it authenticated writes nothing.
     const written = await prisma.agentToken.updateMany({
-      where: { id: agentId, accountId: ctx.account.id, revokedAt: null, scope: "full" },
+      where: { id: agentId, accountId: ctx.account.id, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES } },
       data: { readiness: readiness as unknown as Prisma.InputJsonValue, readinessAt: now },
     });
     if (written.count !== 1) return refuse(401, "agent_revoked", "This agent's key has been revoked.");

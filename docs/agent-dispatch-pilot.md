@@ -19,7 +19,9 @@ authenticated, compatible agent CLI are prerequisites. The JavaScript worker
 has no native dependency, so the same bundle supports Windows x64 and ARM64;
 the local Node.js and agent executables must support that machine.
 
-The installer asks for a fresh Back Channel connect code locally. Credentials,
+The installer asks for a fresh Back Channel worker code ("Connect a worker on a PC") locally; it mints a worker key,
+which reaches only the worker's own routes. Run it again with a code from Re-issue to swap an older full key for a
+worker key (the old key is revoked). Credentials,
 private keys, task text, and results remain in its private local state directory.
 Do not put that directory in a shared vault. Follow the printed instructions
 and [worker setup](../packages/worker/README.md) to pin each peer's public keys

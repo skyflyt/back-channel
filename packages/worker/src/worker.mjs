@@ -16,6 +16,14 @@ export class Client {
         error.status = response.status;
         throw error;
     } return response.json(); }
+    /**
+     * DELETE /api/agents/self with this config's key: the key revokes itself (rekey, after the new key is saved).
+     * Resolves true when it is gone (204, or 401: already dead); false on any other answer; throws only on network errors.
+     */
+    async revokeSelf() {
+        const response = await fetch(this.base + '/api/agents/self', { method: 'DELETE', headers: { Authorization: `Bearer ${this.config.token}` }, signal: AbortSignal.timeout(10000), redirect: 'error' });
+        return response.status === 204 || response.status === 401;
+    }
     /** PUT /api/agents/self/readiness with this agent's key: the non-secret readiness report. Resolves { status }; throws only on network errors. */
     async reportReadiness(report) {
         const response = await fetch(this.base + '/api/agents/self/readiness', { method: 'PUT', headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(report), signal: AbortSignal.timeout(10000), redirect: 'error' });

@@ -377,3 +377,17 @@ test("machines: each PC lists the agents reporting from it; executors says who i
   assert.ok(!JSON.stringify(r.body).includes("BEGIN PUBLIC KEY"), "no keys, only names and states");
   assert.equal((await get("machines", { as: KEY.conn })).status, 403, "still full-scope keys only");
 });
+
+test("S3: a PC's worker key reports its readiness and counts as that PC's worker; it can't ask for machines or start a session", async () => {
+  row(A.shop).scope = "worker";
+  assert.equal((await put(report(A.shop), { as: KEY.shop })).status, 200);
+  assert.ok(row(A.shop).readinessAt, "recorded");
+  const card = await get("readiness", { cookie: "cs_a" });
+  assert.equal(card.status, 200);
+  assert.ok(card.body.agents.some((a: Row) => a.agentId === A.shop && a.pc?.hostDeviceId === PC1), "the dashboard lists the worker against its PC");
+  const machines = await get("machines", { as: KEY.shop });
+  assert.equal(machines.status, 403, "asking for PCs is an agent's job, not the worker key's");
+  // As an executor for a full agent's session, the worker still counts as ready.
+  const full = await get("machines", { as: KEY.laptop });
+  assert.ok(full.body.executors.some((e: Row) => e.agentId === A.shop && e.ready), "a worker key can drive a PC");
+});

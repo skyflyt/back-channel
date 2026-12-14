@@ -35,14 +35,17 @@ import AgentsReadiness from "./agents-readiness";
 import SecretsCard from "./secrets-card";
 import AgentsSection from "./agents-section";
 import AddDevice, { type AddChoice } from "./add-device";
-import { PC_ONLY_NOTE, ROLE_NOUN, connectionStatus, deviceRoleLine, type RemoteRole } from "./remote-copy";
+import { PC_ONLY_NOTE, ROLE_NOUN, UNLOCK_APPROVED, UNLOCK_HELD_NOTE, UNLOCK_NEEDS_PASSKEY, connectionStatus, deviceRoleLine, fingerprintChangedLine, type RemoteRole } from "./remote-copy";
+import { sendWithStepUp } from "../passkey-client";
 
 // Where the apps are published (a public repository; the source repository is private). The page
 // links to it rather than fetching it: connect-src is 'self', and a download list that is always
 // the releases page cannot go stale.
 const RELEASES_URL = "https://github.com/skyflyt/appbridge-releases/releases";
 
-interface RemoteDevice { id: string; role: RemoteRole; label: string | null; relayEnabled: boolean; enabled: boolean; connectorSpkiSha256: string; createdAt: string; revokedAt: string | null; routePublishedAt?: string | null; accountPairing?: boolean; }
+// GET /api/appbridge/v1/account/devices?v=2: v1 plus unlockHeld (S5) and fingerprintChangedAt (S6) on every device.
+interface RemoteDevice { id: string; role: RemoteRole; label: string | null; relayEnabled: boolean; enabled: boolean; connectorSpkiSha256: string; createdAt: string; revokedAt: string | null; routePublishedAt?: string | null; accountPairing?: boolean;
+  unlockHeld?: boolean; fingerprintChangedAt?: string | null; }
 interface DevicesReply { rollout: boolean; entitled: boolean; devices: RemoteDevice[]; }
 interface Connection { hostDeviceId: string; remoteDeviceId: string; at: string; }
 // GET /api/appbridge/v1/billing/status (docs/remote-paid-tier.md). null = billing isn't offered here.
@@ -101,8 +104,10 @@ function PlanCard({ billing, busy, message, demo, onOpen }: { billing: BillingSt
 }
 
 /** PCs, or Phones and laptops: the connected devices of one role, each with Revoke. */
-function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, onRevoke, note, guide, warn }: {
+function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, onRevoke, onApprove, note, guide, warn }: {
   id: string; title: string; sub: string; devices: RemoteDevice[]; revokedCount: number; empty: string; busy: string; demo: boolean; onRevoke: (d: RemoteDevice) => void; note?: string;
+  /** S5: approve unlock for a held device (a passkey step-up). */
+  onApprove?: (d: RemoteDevice) => void;
   guide?: (device: RemoteDevice) => { next: string; ready: boolean; lastAttempt?: string };
   /** A plain warning above the rows (D1: PCs nothing is registered to reach). */
   warn?: string;
@@ -121,6 +126,8 @@ function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, 
             <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
               <div className="ds-iname">{deviceName(d, "")}</div>
               <div className="ds-imeta">{deviceRoleLine(d.role, d.relayEnabled)} · registered <time dateTime={d.createdAt} title={new Date(d.createdAt).toLocaleString()}>{ago(d.createdAt)}</time></div>
+              {d.unlockHeld && <p className="ds-call warn" role="status" style={{ margin: "8px 0 0", padding: "8px 12px", fontSize: 13 }}>{UNLOCK_HELD_NOTE}</p>}
+              {d.fingerprintChangedAt && <p className="ds-call warn" role="status" style={{ margin: "8px 0 0", padding: "8px 12px", fontSize: 13 }}>{fingerprintChangedLine(new Date(d.fingerprintChangedAt).toLocaleString())}</p>}
               {/* The PC's "what next" line, always shown (D1): a PC that can't be reached says why, first thing. */}
               {details && <div style={{ marginTop: 8 }} aria-label={`What next for ${deviceName(d, "this PC")}`}>
                 <p className={details.ready ? "ds-cardsub" : "ds-call warn"} style={details.ready ? { margin: "6px 0" } : { margin: "6px 0", padding: "8px 12px", fontSize: 13 }}>
@@ -129,6 +136,7 @@ function DeviceList({ id, title, sub, devices, revokedCount, empty, busy, demo, 
                 {details.lastAttempt && <p className="ds-fine">{details.lastAttempt}</p>}
               </div>}
             </div>
+            {d.unlockHeld && onApprove && <button className="ds-btn" disabled={demo || !!busy} aria-label={`Approve ${deviceName(d, "device")}`} onClick={() => onApprove(d)}>Approve</button>}
             <button className="ds-btn danger" disabled={demo || !!busy} aria-label={`Revoke ${deviceName(d, "device")}`} onClick={() => onRevoke(d)}>Revoke</button>
           </div>
         );
@@ -193,7 +201,7 @@ export default function DevicesPage() {
       approval.current ??= consumeApprovalLink();
       await approval.current;
       if (version !== loadVersion.current) return;
-      const r = await fetch("/api/appbridge/v1/account/devices", { credentials: "include" });
+      const r = await fetch("/api/appbridge/v1/account/devices?v=2", { credentials: "include" });
       if (version !== loadVersion.current) return;
       if (r.status === 401) {
         ++billingVersion.current;
@@ -304,6 +312,19 @@ export default function DevicesPage() {
     finally { setBusy(""); }
   }
 
+  // S5: approve a held device here, with the passkey step-up (approve_unlock, for exactly this device).
+  async function approveUnlock(d: RemoteDevice) {
+    if (demo || !window.confirm(`Approve ${deviceName(d, "this device")}? It can then unlock your PCs. Approve it only if you just added it yourself.`)) return;
+    setBusy(d.id);
+    try {
+      const r = await sendWithStepUp("approve_unlock", d.id, (h) => fetch(`/api/appbridge/v1/account/devices/${encodeURIComponent(d.id)}/approve-unlock`, {
+        method: "POST", credentials: "include", headers: { "content-type": "application/json", "x-bc-csrf": csrf(), ...h }, body: "{}",
+      }));
+      if (r.ok) { setMessage(UNLOCK_APPROVED(deviceName(d, "The device"))); await load(); }
+      else setMessage(r.needsPasskey || r.body.error === "step_up_off" ? UNLOCK_NEEDS_PASSKEY : (r.message ?? "Couldn't approve it. Try again."));
+    } finally { setBusy(""); }
+  }
+
   const byId = new Map((data?.devices ?? []).map((d) => [d.id, d]));
   const live = (data?.devices ?? []).filter((d) => !d.revokedAt);
   const pcs = live.filter((d) => d.role === "host");
@@ -365,7 +386,7 @@ export default function DevicesPage() {
               empty="No PCs connected yet. Add → A PC gives you the code to type there."
               note={access} />
 
-            <DeviceList id="phones" title="Phones and laptops" devices={phones} revokedCount={revokedPhones} busy={busy} demo={demo} onRevoke={revoke}
+            <DeviceList id="phones" title="Phones and laptops" devices={phones} revokedCount={revokedPhones} busy={busy} demo={demo} onRevoke={revoke} onApprove={approveUnlock}
               sub="Devices running Back Channel on your phone, or the client on a laptop, that reach your PCs. Your phone is also where you approve things."
               empty="No phones or laptops connected yet. Add → A phone or laptop gives you the code to type there." />
             {message && <p className="ds-fine" style={{ margin: "-6px 0 0" }} aria-live="polite">{message}</p>}

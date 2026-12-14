@@ -21,6 +21,7 @@ import { DEMO_ACCOUNT } from "@/lib/demo-data";
 import { AddPasskeyInline, usePasskeys } from "../passkeys";
 import { sendWithStepUp, type Guarded } from "../passkey-client";
 import { agentHealth, csrf, RUNTIME_LABEL, when, type AgentRow } from "../shared";
+import { REISSUE_NOTE, WORKER_CONNECT_STEPS, WORKER_DEFAULT_NAME, WORKER_REISSUE_STEPS, needsReissue } from "./remote-copy";
 
 const RUNTIME_OPTIONS = [["other", "Other / not sure"], ["cowork", "Cowork (Claude desktop)"], ["claude_code", "Claude Code (CLI)"], ["codex", "Codex (CLI)"], ["chatgpt", "ChatGPT (web)"], ["claude_web", "Claude.ai web (chat tab)"]] as const;
 // Runtimes that can read a URL but can't POST: they can install read-only tools but cannot connect an account.
@@ -69,6 +70,7 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
   const [exExpiry, setExExpiry] = useState(0); // epoch ms
   const [exCopied, setExCopied] = useState(false);
   const [exErr, setExErr] = useState("");
+  const [exWorker, setExWorker] = useState(false); // the code on show is a worker code: steps for the PC, not a chat paste
   // The developer-key escape hatch, behind an explainer.
   const [bootstrap, setBootstrap] = useState<string | null>(null);
   const [bootstrapCopied, setBootstrapCopied] = useState(false);
@@ -78,11 +80,18 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
   const passkeys = usePasskeys(!demo);
   const [passkeyFor, setPasskeyFor] = useState<{ retry: () => void } | null>(null);
 
+  // The account's PC workers (Dispatch-enrolled or reporting readiness), from the readiness card's own read. A worker
+  // whose key is still "full" was set up before worker keys: it shows "Re-issue needed" (same-account access S3).
+  const [workerIds, setWorkerIds] = useState<Set<string>>(new Set());
   const loadAgents = useCallback(async () => {
     if (demo) return;
     try {
       const r = await fetch("/api/account/agents", { credentials: "include" });
       if (r.ok) { const j = await r.json(); const list: AgentRow[] = j.agents ?? []; setAgents(list); setVaultBridge(j.vault_bridge === "on"); onAgents?.(list); }
+    } catch { /* leave as-is */ }
+    try {
+      const r = await fetch("/api/remote-app/readiness", { credentials: "include" });
+      if (r.ok) { const j = await r.json(); setWorkerIds(new Set(((j.agents ?? []) as { agentId?: string }[]).map((x) => x.agentId).filter((x): x is string => typeof x === "string"))); }
     } catch { /* leave as-is */ }
   }, [demo, onAgents]);
   useEffect(() => { loadAgents(); }, [loadAgents]);
@@ -129,6 +138,7 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
     }), passkeys.connectHint);
     const j = r.body as { code?: string; paste_prompt?: string; expires_at?: string };
     if (r.ok && j.code) {
+      setExWorker(false);
       setExCode(j.code); setExPrompt(plugin ? `Connect Back Channel with code ${j.code} using the installed Back Channel plugin.` : j.paste_prompt ?? "");
       setExExpiry(new Date(j.expires_at ?? 0).getTime()); setExCopied(false); setLegacyFormOpen(false);
       if (plugin) { setConnectTrack("quick"); setLegacyOpen(true); onConnectOpenChange(false); }
@@ -175,10 +185,35 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
     const j = r.body as { code?: string; paste_prompt?: string; expires_at?: string };
     setLegacyOpen(true); // reconnect rides the agent-code panel
     if (r.ok && j.code) {
+      setExWorker(false);
       setExCode(j.code); setExPrompt(a.runtime_type === "codex" ? `Connect Back Channel with code ${j.code} using the installed Back Channel plugin.` : j.paste_prompt ?? ""); setExExpiry(new Date(j.expires_at ?? 0).getTime()); setExCopied(false); setLegacyFormOpen(false);
       if (a.runtime_type === "codex") setConnectTrack("quick");
     } else if (r.needsPasskey) {
       setPasskeyFor({ retry: () => { void passkeys.reload(); void reconnectAgent(a); } });
+    } else {
+      setExErr(mintError(r));
+    }
+    setTimeout(() => document.querySelector("#connect-agent")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+    setBusy("");
+  };
+
+  // A worker code (S3): mints a "worker" key, which reaches only the worker's own routes and never the dashboard. For a
+  // new PC worker, or to re-issue an older worker's full key (re-run the installer on that PC and enter the code).
+  const mintWorkerCode = async (name: string, busyKey: string, reissue: boolean) => {
+    setBusy(busyKey); setExErr(""); setPasskeyFor(null);
+    const r = await sendWithStepUp("connect_agent", null, (h) => fetch("/api/auth/exchange-code", {
+      method: "POST", credentials: "include",
+      headers: { "content-type": "application/json", "x-bc-csrf": csrf(), ...h },
+      body: JSON.stringify({ agent_name: name, runtime_type: "other", scope: "worker" }),
+    }), passkeys.connectHint);
+    const j = r.body as { code?: string; expires_at?: string };
+    setLegacyOpen(true);
+    if (r.ok && j.code) {
+      setExCode(j.code); setExWorker(true);
+      setExPrompt(reissue ? WORKER_REISSUE_STEPS(j.code) : WORKER_CONNECT_STEPS(j.code));
+      setExExpiry(new Date(j.expires_at ?? 0).getTime()); setExCopied(false); setLegacyFormOpen(false); setConnectTrack("quick");
+    } else if (r.needsPasskey) {
+      setPasskeyFor({ retry: () => { void passkeys.reload(); void mintWorkerCode(name, busyKey, reissue); } });
     } else {
       setExErr(mintError(r));
     }
@@ -237,12 +272,14 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
         {agents.map((a) => {
           const h = agentHealth(a.last_used_at);
           const cold = h.key === "stale" || h.key === "sleeping";
+          const reissue = needsReissue(a, workerIds);
           return (
             <div className="ds-item" key={a.id}>
               <HealthDot color={h.color} label={h.label} />
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="ds-iname">{a.name} <Chip tone={h.key === "active" ? "ok" : cold ? "warn" : undefined}>{h.label}</Chip> <Chip>{RUNTIME_LABEL[a.runtime_type] ?? a.runtime_type}</Chip></div>
                 <div className="ds-imeta">added {when(a.created_at)} · {a.last_used_at ? `last heard from ${when(a.last_used_at)}` : "never used yet"}</div>
+                {reissue && <div className="ds-call warn" style={{ marginTop: 8, padding: "8px 12px", fontSize: 12.5 }}><strong>Re-issue needed.</strong> {REISSUE_NOTE}</div>}
                 {cold && <div className="ds-call warn" style={{ marginTop: 8, padding: "8px 12px", fontSize: 12.5 }}>This agent hasn&apos;t been heard from in a while. If you expect it running, its runtime may have lost its own login — see the FAQ.</div>}
                 {agentCheck[a.id] && <div className="ds-call" style={{ marginTop: 8, padding: "8px 12px", fontSize: 12.5, background: "#f8fafc", border: "1px solid var(--ds-line)" }}>{agentCheck[a.id]}</div>}
                 {a.scope === "connector" && (a.vault_grant_at || vaultBridge) && (
@@ -256,6 +293,7 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
                 )}
               </div>
               <div className="ds-iright">
+                {reissue && <button className="ds-link" disabled={busy === `reissue:${a.id}` || demo} onClick={() => mintWorkerCode(a.name, `reissue:${a.id}`, true)}>{busy === `reissue:${a.id}` ? "…" : "Re-issue"}</button>}
                 <button className="ds-link" disabled={busy === `check:${a.id}` || demo} onClick={() => checkAgent(a)}>{busy === `check:${a.id}` ? "checking…" : "Check status"}</button>
                 {cold && <button className="ds-link" disabled={busy === `reconnect:${a.id}` || demo} onClick={() => reconnectAgent(a)}>{busy === `reconnect:${a.id}` ? "…" : "Reconnect"}</button>}
                 <button className="ds-link" disabled={busy === `rename:${a.id}` || demo} onClick={() => renameAgent(a.id, a.name)}>Rename</button>
@@ -356,7 +394,10 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
             </div>
           </div>
         ) : (
-          <button className="ds-btn" onClick={openConnect}>Connect an agent</button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button className="ds-btn" onClick={openConnect}>Connect an agent</button>
+            <button className="ds-btn ghost" disabled={busy === "worker-code" || demo} onClick={() => mintWorkerCode(WORKER_DEFAULT_NAME, "worker-code", false)}>{busy === "worker-code" ? "…" : "Connect a worker on a PC"}</button>
+          </div>
         )}
 
         {/* The agent-code flow, for runtimes without MCP. */}
@@ -388,7 +429,9 @@ export default function AgentsSection({ demo, connectOpen, onConnectOpenChange, 
                 );
               })() : (
                 <div className="ds-call acc">
-                  <p style={{ margin: "0 0 8px", fontWeight: 600 }}>📋 Paste this to your assistant — <strong>good for 15 minutes</strong>, get a fresh one anytime.</p>
+                  <p style={{ margin: "0 0 8px", fontWeight: 600 }}>{exWorker
+                    ? <>On that PC, not in an agent chat — <strong>good for 15 minutes</strong>, get a fresh one anytime.</>
+                    : <>📋 Paste this to your assistant — <strong>good for 15 minutes</strong>, get a fresh one anytime.</>}</p>
                   <pre className="ds-pre">{exPrompt}</pre>
                   <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
                     <button className="ds-btn" onClick={() => { navigator.clipboard?.writeText(exPrompt).catch(() => {}); setExCopied(true); setTimeout(() => setExCopied(false), 1500); }}>{exCopied ? "✓ Copied" : "Copy"}</button>

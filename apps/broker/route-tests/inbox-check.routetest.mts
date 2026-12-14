@@ -17,7 +17,11 @@ const ACCOUNT = { id: "acct-1", handle: "tester@bc", inboxCheckEnabled: true, in
 before(() => {
   mock.module("@/lib/auth", {
     namedExports: {
-      getAccountFromAuth: async (header) => (header === "Bearer good" ? ACCOUNT : null),
+      // Like the real one: the key's account and scope. "worker" is a PC's worker key (S3), which may check its inbox;
+      // a connector key may not.
+      getAuthContext: async (header) => (header === "Bearer good" ? { account: ACCOUNT, agentTokenId: "agt-1", scope: "full" }
+        : header === "Bearer worker" ? { account: ACCOUNT, agentTokenId: "agt-2", scope: "worker" }
+        : header === "Bearer connector" ? { account: ACCOUNT, agentTokenId: "agt-3", scope: "connector" } : null),
     },
   });
   // The route imports this only for its side effect (registering the shared
@@ -108,4 +112,11 @@ test("wait defaults to 0 (immediate) when omitted", async () => {
   const elapsed = Date.now() - start;
   assert.equal(res.status, 200);
   assert.ok(elapsed < 100, `no wait param = immediate return (took ${elapsed}ms)`);
+});
+test("S3: a PC's worker key may check its inbox (the worker's long-poll); a connector key may not, as before", async () => {
+  const { GET } = await import("@/app/api/inbox/check/route");
+  const call = async (key: string) => GET(new Request("https://back-channel.app/api/inbox/check", { headers: { authorization: `Bearer ${key}` } }) as never);
+  assert.equal((await call("worker")).status, 200);
+  assert.equal((await call("good")).status, 200);
+  assert.equal((await call("connector")).status, 401, "a hosted connector never had this route");
 });
