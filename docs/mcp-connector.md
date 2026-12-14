@@ -387,6 +387,22 @@ Two limits to know before leaning on this:
   `{"type":"enc",…}`. It can see threads, invites and counts, and exchange
   plaintext frames.
 
+### One first-party client: Back Channel Remote (`bc-remote`)
+
+The same authorization server also signs in the AppBridge apps themselves (same-account access S8). `bc-remote` is
+a static client, never registered, and what its token endpoint answers is an **install grant**, not a token for
+`/api/mcp`. The full request and reply shapes are in
+[appbridge-remote-access.md](appbridge-remote-access.md), "Sign-in: the install grant". What differs from the
+connector clients above:
+
+- Its redirects are fixed: `http://127.0.0.1:<any port>/callback` and `https://back-channel.app/app/callback` (an
+  Android App Link). `localhost` is refused.
+- `state` is required as well as PKCE S256. `resource` is not used.
+- The consent screen names the device and lists one tick-box line per scope. **Allow always takes the passkey step-up
+  `add_device`**, even with `APPROVAL_STEP_UP=off`. An account with no passkey creates one on the page first.
+- Its authorization codes are stored with purpose `install`. A connector's `oauth` code can't be redeemed as one, and
+  the reverse is also refused.
+
 ## Tool list
 
 All ten tools are thin wrappers over the already-bearer-authed REST routes —

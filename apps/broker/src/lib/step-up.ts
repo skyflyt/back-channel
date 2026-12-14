@@ -26,6 +26,15 @@
  *   grant_vault       letting one hosted connector (claude.ai, ChatGPT over OAuth) read the person's notes vault through
  *                     the bc_vault_* tools (docs/vault-bridge.md, step 4; src/lib/vault-grant.ts); target: that connector's
  *                     agent id. ALWAYS needs a passkey: with APPROVAL_STEP_UP=off the grant is refused, not waved through.
+ *   approve_unlock    approving unlock for a held device from the dashboard (same-account access S5,
+ *                     POST /api/appbridge/v1/account/devices/{id}/approve-unlock); target: that device's id (22 characters
+ *                     of base64url, kept exactly as it is: device ids are case-sensitive). ALWAYS needs a passkey, like
+ *                     grant_vault: with APPROVAL_STEP_UP=off the approval is refused (approve from an approved device instead).
+ *   add_device        approving a Back Channel Remote sign-in on /oauth/authorize (same-account access S8, ruling 4): the
+ *                     install grant that registers this device as a PC, a phone or laptop and an agent worker; no
+ *                     target. ALWAYS required, for every account: APPROVAL_STEP_UP=off does not skip it (the grant is
+ *                     checked all the same, see ALWAYS_STEP_UP), and an account with no passkey adds one on that page
+ *                     first (the first passkey needs no step-up).
  * Denying, stopping and cancelling are never gated: refusing stays one click. Agent (bearer) routes are unchanged.
  *
  * The grant: POST /api/account/passkeys/step-up/verify (src/lib/passkeys.ts) answers a verified ceremony with a random
@@ -44,7 +53,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 
 export const STEP_UP_HEADER = "x-bc-step-up";
-export const STEP_UP_ACTIONS = ["approve_session", "resume_session", "approve_support", "connect_agent", "manage_passkeys", "approve_secret", "secret_broker_admin", "grant_vault"] as const;
+export const STEP_UP_ACTIONS = ["approve_session", "resume_session", "approve_support", "connect_agent", "manage_passkeys", "approve_secret", "secret_broker_admin", "grant_vault", "approve_unlock", "add_device"] as const;
 export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
 /** A ceremony (the WebAuthn prompt) may take this long; the browser's own timeout is 60 seconds. */
 export const CEREMONY_TTL_MS = 5 * 60_000;
@@ -54,6 +63,11 @@ export const GRANT_TTL_MS = 2 * 60_000;
 const GRANT_PREFIX = "bcsu_";
 const GRANT_SHAPE = /^bcsu_[A-Za-z0-9_-]{43}$/;
 const TARGET_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** An AppBridge device id (approve_unlock's target): 22 characters of base64url, case-sensitive. */
+const DEVICE_TARGET_SHAPE = /^[A-Za-z0-9_-]{22}$/;
+
+/** Actions APPROVAL_STEP_UP=off never waves through: requireStepUp checks their grant whatever the switch says. */
+export const ALWAYS_STEP_UP: ReadonlySet<StepUpAction> = new Set<StepUpAction>(["add_device"]);
 
 /** False only when APPROVAL_STEP_UP is "off" (any case). Unset, or anything else, enforces. */
 export function stepUpEnforced(): boolean {
@@ -67,12 +81,13 @@ export function isStepUpAction(v: unknown): v is StepUpAction {
 /** The approvals, "go on" and the secret broker actions name what they are for; the other actions name nothing. */
 export function actionTakesTarget(action: StepUpAction): boolean {
   return action === "approve_session" || action === "resume_session" || action === "approve_support"
-    || action === "approve_secret" || action === "secret_broker_admin" || action === "grant_vault";
+    || action === "approve_secret" || action === "secret_broker_admin" || action === "grant_vault" || action === "approve_unlock";
 }
 
-/** A target id as the approvals use them (a UUID), or null. */
+/** A target id as the approvals use them (a UUID, lower-cased; for approve_unlock a device id, as it is), or null. */
 export function cleanTarget(action: StepUpAction, v: unknown): string | null | undefined {
   if (!actionTakesTarget(action)) return v === undefined || v === null ? null : undefined;
+  if (action === "approve_unlock") return typeof v === "string" && DEVICE_TARGET_SHAPE.test(v) ? v : undefined;
   return typeof v === "string" && TARGET_SHAPE.test(v) ? v.toLowerCase() : undefined;
 }
 
@@ -113,7 +128,7 @@ export async function requireStepUp(
   db: Db,
   q: { accountId: string; action: StepUpAction; targetId?: string | null; grant: string | null | undefined; now: Date },
 ): Promise<StepUpRefusal | null> {
-  if (!stepUpEnforced()) return null;
+  if (!stepUpEnforced() && !ALWAYS_STEP_UP.has(q.action)) return null;
   if ((await db.accountPasskey.count({ where: { accountId: q.accountId } })) === 0) return PASSKEY_REQUIRED;
   const grant = typeof q.grant === "string" ? q.grant.trim() : "";
   if (!grant) return CONFIRM;
@@ -121,7 +136,7 @@ export async function requireStepUp(
   const spent = await db.passkeyChallenge.updateMany({
     where: {
       grantHash: grantHash(grant), accountId: q.accountId, kind: "step_up", action: q.action,
-      targetId: actionTakesTarget(q.action) ? (q.targetId ?? "").toLowerCase() : null,
+      targetId: actionTakesTarget(q.action) ? (q.action === "approve_unlock" ? (q.targetId ?? "") : (q.targetId ?? "").toLowerCase()) : null,
       usedAt: null, expiresAt: { gt: q.now },
     },
     data: { usedAt: q.now },

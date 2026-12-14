@@ -15,7 +15,7 @@ import {
 } from "@/lib/mcp/protocol.mjs";
 import { TOOLS, getTool, normalizeToolArgs, validateToolArgs } from "@/lib/mcp/tools.mjs";
 import { wwwAuthenticate } from "@/lib/oauth.mjs";
-import { hasFullScope } from "@/lib/agent-scope";
+import { hasConnectorRouteScope, hasFullScope } from "@/lib/agent-scope";
 
 // The wrapped route handlers — tools dispatch to these IN-PROCESS (no HTTP
 // round-trip, no duplicated logic). Each keeps enforcing its own participant/
@@ -305,6 +305,12 @@ export async function POST(req: NextRequest) {
       rpcError(null, -32001, "Unauthorized: send Authorization: Bearer <bc_ token> (mint one in Settings → Connect an agent)"),
       { status: 401, headers: { "WWW-Authenticate": wwwAuthenticate(origin) } },
     );
+  }
+
+  // A full key or a connector. A PC's worker key never reaches the MCP tools (S3: it is not the human, and not an app
+  // the person connected); nor does any scope added later. 403, so the worker doesn't take its key for a bad one.
+  if (!hasConnectorRouteScope(ctx)) {
+    return NextResponse.json(rpcError(null, -32001, "Forbidden: this is a PC's worker key. Connect an agent from the Back Channel dashboard for the MCP tools."), { status: 403 });
   }
 
   const rl = rateLimit("mcp", ctx.account.id, 120, 60_000);

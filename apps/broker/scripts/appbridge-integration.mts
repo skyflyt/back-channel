@@ -59,6 +59,39 @@ try{
  const remote={...(await remoteRes.json()) as {deviceId:string;credential:string},key:remoteKey};
  console.log('PASS: a device code raced by four exchanges registers exactly one device');
 
+ // S8, the install grant: its OAuth code redeemed four times at once mints exactly one grant; its codes carry the
+ // installation into the real columns; each is redeemed exactly once under contention; the remote starts held.
+ {
+  const {oauthCodeKey,INSTALL_CODE_PURPOSE}=await import('../src/lib/oauth.mjs');
+  const {POST:tokenPost}=await import('../src/app/api/oauth/token/route.ts');
+  const {POST:exchangePost}=await import('../src/app/api/auth/exchange/route.ts');
+  const verifier=randomBytes(48).toString('base64url'),challenge=createHash('sha256').update(verifier).digest('base64url');
+  const loopback='http://127.0.0.1:53127/callback',oauthCode=randomBytes(32).toString('base64url');
+  await prisma.exchangeCode.create({data:{codeHash:oauthCodeKey({code:oauthCode,clientId:'bc-remote',redirectUri:loopback,codeChallenge:challenge}),accountId:account.id,
+   purpose:INSTALL_CODE_PURPOSE,agentName:'Integration PC',runtimeType:'other',scope:'appbridge.host appbridge.remote agent.worker',expiresAt:new Date(Date.now()+120_000)}});
+  const tokenCall=()=>tokenPost(new NextRequest('https://back-channel.app/api/oauth/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({grant_type:'authorization_code',client_id:'bc-remote',redirect_uri:loopback,code_verifier:verifier,code:oauthCode}).toString()}));
+  const granted=await together(4,()=>tokenCall());
+  assert.deepEqual(statuses(granted),[200,400,400,400]);
+  const grant=await granted.find(r=>r.status===200)!.json() as {installationId:string;hostCode:string;remoteCode:string;workerCode:string;expiresAt:string};
+  assert.deepEqual(Object.keys(grant),['installationId','hostCode','remoteCode','workerCode','expiresAt']);
+  assert.equal(await prisma.appBridgeDeviceCode.count({where:{accountId:account.id,installationId:grant.installationId}}),2,'exactly one grant: one host and one remote code');
+  assert.equal((await exchange(grant.hostCode,'remote',p256())).status,409,'role-pinned');
+  const remotes=await Promise.all([p256(),p256(),p256(),p256()].map(k=>exchange(grant.remoteCode,'remote',k)));
+  assert.deepEqual(statuses(remotes),[200,410,410,410]);
+  const held=await prisma.appBridgeDevice.findUniqueOrThrow({where:{id:((await remotes.find(r=>r.status===200)!.json()) as {deviceId:string}).deviceId}});
+  assert.equal(held.installationId,grant.installationId);
+  assert.equal(held.unlockApprovedAt,null,'an install grant remote starts held');
+  const workers=await together(4,()=>exchangePost(new NextRequest('https://back-channel.app/api/auth/exchange',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:grant.workerCode})})));
+  assert.deepEqual(statuses(workers),[200,410,410,410]);
+  const workerKeys=await prisma.agentToken.findMany({where:{accountId:account.id,installationId:grant.installationId}});
+  assert.deepEqual(workerKeys.map(k=>k.scope),['worker'],'one worker key, worker scope, carrying the installation');
+  // The held remote is not on this script's other counts: revoke it so the caps below see the devices they expect.
+  await prisma.appBridgeDevice.update({where:{id:held.id},data:{revokedAt:new Date(),enabled:false}});
+  await prisma.appBridgeCredential.updateMany({where:{deviceId:held.id},data:{revokedAt:new Date()}});
+  console.log('PASS: an install grant is minted once under contention; its role-pinned codes each register exactly once, the remote held, the worker key worker-scoped');
+ }
+
  assert.equal((await ab.setRelay(call('PUT','/hosts/self/relay',host.credential,{enabled:true}))).status,200);
  // The host re-sends its attestation while the first is in flight: a unique race on one pairing row.
  assert.deepEqual(statuses(await together(4,()=>ab.attestPairing(call('PUT','/hosts/self/pairings/enr-1',host.credential,{remoteDeviceId:remote.deviceId}),'enr-1'))),[204,204,204,204]);
@@ -121,11 +154,16 @@ try{
  assert.ok(perPc.every(g=>g._count<=4),'4 per PC holds under contention');
  console.log('PASS: a laptop on several PCs: 4 per PC and 8 in total hold under concurrent redeems, no 503');
 
- // A PC reconnecting its waiting connection: the per-account presence cap (4) holds under contention too.
+ // A PC reconnecting its waiting connection: the per-account presence cap holds under contention too. Since
+ // same-account access Phase 1 the cap is max(4, relay-on PCs + 2) (presenceCap() in src/lib/appbridge.ts), not a
+ // flat 4: this account now has three relay-on PCs (host and the two above), so the cap is 5. Two held, four racing:
+ // exactly three more are admitted, and never a sixth.
+ const relayOnPcs=await prisma.appBridgeDevice.count({where:{accountId:account.id,role:'host',revokedAt:null,enabled:true,relayEnabled:true}});
+ assert.equal(relayOnPcs,3,'three relay-on PCs at this point');
  for(let i=0;i<2;i++)assert.equal((await redeem(await presencePass(),'presence',host.key.fp)).status,200);
  const presence=await together(4,()=>presencePass());
- assert.deepEqual(statuses(await Promise.all(presence.map(p=>redeem(p,'presence',host.key.fp)))),[200,200,409,409]);
- assert.equal(await leases('presence'),4);
+ assert.deepEqual(statuses(await Promise.all(presence.map(p=>redeem(p,'presence',host.key.fp)))),[200,200,200,409]);
+ assert.equal(await leases('presence'),Math.max(4,relayOnPcs+2),'the presence cap (relay-on PCs + 2) holds under contention');
  console.log('PASS: concurrent presence redeems never surface a 503, and the presence cap holds');
 
  // Device takeover (Skylar, 2026-09-25). Three remotes relayed at once: a fourth is told at pass issue
@@ -164,7 +202,7 @@ try{
  assert.deepEqual(statuses(await Promise.all(racedPasses.map((p,i)=>redeem(p,'session',phones[3+i].key.fp)))),[200,409],"redeem's 3-remote limit is the backstop");
  const relayed=await prisma.appBridgeLease.findMany({where:{accountId:account.id,purpose:'session',expiresAt:{gt:new Date()}},select:{remoteDeviceId:true},distinct:['remoteDeviceId']});
  assert.equal(relayed.length,3,'never a fourth remote');
- assert.equal(await leases('presence'),4,'presence leases are never displaced');
+ assert.equal(await leases('presence'),Math.max(4,relayOnPcs+2),'presence leases are never displaced');
  console.log('PASS: concurrent takeovers of one device take it over once, never 503, and never admit a fourth remote');
 
  // Remote app sessions (docs/remote-app-sessions.md): the PC's "agent" lease under contention. With three

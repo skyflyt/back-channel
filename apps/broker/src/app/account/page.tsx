@@ -148,6 +148,8 @@ export default function AccountPage() {
   const [recent, setRecent] = useState<Sess[]>([]);
   const [trust, setTrust] = useState<TrustPeer[]>([]);
   const [inbox, setInbox] = useState<InboxReq[]>([]);
+  const [inboxReady, setInboxReady] = useState<boolean | null>(null);
+  const [sessionsReady, setSessionsReady] = useState<boolean | null>(null);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
   const [showAudit, setShowAudit] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null); // "Copied ✓" on a Settings copy button
@@ -213,8 +215,10 @@ export default function AccountPage() {
   const loadSessions = useCallback(async () => {
     try {
       const r = await fetch("/api/account/sessions", { credentials: "include" });
-      if (r.ok) { const j = await r.json(); setActive(j.active ?? []); setRecent(j.recent ?? []); }
-    } catch { /* leave as-is */ }
+      if (!r.ok) { setSessionsReady(false); return; }
+      const j = await r.json();
+      setActive(Array.isArray(j.active) ? j.active : []); setRecent(Array.isArray(j.recent) ? j.recent : []); setSessionsReady(Array.isArray(j.active));
+    } catch { setSessionsReady(false); }
   }, []);
 
   const loadTrust = useCallback(async () => {
@@ -227,8 +231,10 @@ export default function AccountPage() {
   const loadInbox = useCallback(async () => {
     try {
       const r = await fetch("/api/inbox", { credentials: "include" });
-      if (r.ok) setInbox((await r.json()).requests ?? []);
-    } catch { /* leave as-is */ }
+      if (!r.ok) { setInboxReady(false); return; }
+      const j = await r.json();
+      setInbox(Array.isArray(j.requests) ? j.requests : []); setInboxReady(Array.isArray(j.requests));
+    } catch { setInboxReady(false); }
   }, []);
 
   const loadAudit = useCallback(async () => {
@@ -596,6 +602,8 @@ export default function AccountPage() {
   // The Devices cards' reads and the plate, for Approvals and what's happening (once, here, before any early return).
   const activity = useHomeActivity(demoMode, state === "ok");
   // The one "waiting on you" number: the Approvals card's total, also on the Home tab, the metric and the title.
+  const unavailable = demoMode ? [] : activity.unavailable === null || inboxReady === null || sessionsReady === null ? null
+    : [...activity.unavailable, ...(!inboxReady ? ["thread requests"] : []), ...(!sessionsReady ? ["replies"] : [])];
   const waiting = waitingTotal({
     threadRequests: vInbox.length, replies: yoursThreads.length, listOks: activity.okRequests.length, reviews: activity.reviews.length,
     secrets: activity.secretOpen.length, helpCodes: activity.supportPending.length, pcSessions: activity.agentPending.length,
@@ -640,7 +648,7 @@ export default function AccountPage() {
     onAvatarClick: () => openSettings("account"),
     onSignOut: signOut,
     owner: !!me?.admin,
-    waiting: state === "ok" || demoMode ? waiting : null,
+    waiting: (state === "ok" || demoMode) && unavailable?.length === 0 ? waiting : null,
     paletteItems,
     demoBanner: demoMode ? (
       <div className="ds-demo-banner">
@@ -719,15 +727,16 @@ export default function AccountPage() {
       <h1 className="ds-h1">Good {greet}, {m.display_name || shortHandle(m.handle)}</h1>
       <p className="ds-sub">{STORY_LINE}</p>
 
-      <HomeApprovals inbox={vInbox} yours={yoursThreads} activity={activity} demoMode={demoMode} busy={busy}
+      <HomeApprovals inbox={inboxReady === false && !demoMode ? [] : vInbox} yours={sessionsReady === false && !demoMode ? [] : yoursThreads} activity={activity}
+        unavailable={unavailable} reload={() => { activity.reload(); void loadInbox(); void loadSessions(); }} demoMode={demoMode} busy={busy}
         onAccept={acceptInbox} onReject={rejectInbox}
         onOpenRequest={(id) => { setFriendView(null); setNav("messages"); setInboxSel({ kind: "req", id }); }}
         onOpenThread={(id) => { setFriendView(null); setNav("messages"); setInboxSel({ kind: "thread", id }); }}
         onOpenLists={() => goTab("lists")} />
 
       <div className="ds-metrics">
-        <MetricCard label="Waiting on you" value={waiting} accent={waiting > 0}
-          note={waiting ? `${needsYou} in the Inbox · ${waiting - needsYou} elsewhere` : "You're all caught up"} />
+        <MetricCard label="Waiting on you" value={unavailable?.length === 0 ? waiting : "…"} accent={waiting > 0}
+          note={unavailable === null ? "Checking requests" : unavailable.length ? "Some sources unavailable" : waiting ? `${needsYou} in the Inbox · ${waiting - needsYou} elsewhere` : "You're all caught up"} />
         <MetricCard label="Open threads" value={vActive.length} note={`${vRecent.length} finished recently`} />
         <MetricCard label="Agents healthy" value={<>{healthyAgents}<span style={{ color: "var(--ds-mut)", fontSize: 16 }}> / {vAgents.length}</span></>}>
           <div className="ds-hbar"><div style={{ width: `${vAgents.length ? (healthyAgents / vAgents.length) * 100 : 0}%` }} /></div>

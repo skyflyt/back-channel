@@ -83,7 +83,7 @@ export const DEMO_DEVICES = {
     rollout: true,
     entitled: true,
     devices: [
-      { id: "demo-pc-1", role: "host" as const, label: "Office PC", relayEnabled: true, enabled: true, connectorSpkiSha256: "", createdAt: minsAgo(3 * 24 * 60), revokedAt: null },
+      { id: "demo-pc-1", role: "host" as const, label: "Office PC", relayEnabled: true, enabled: true, routePublishedAt: minsAgo(75), accountPairing: true, connectorSpkiSha256: "", createdAt: minsAgo(3 * 24 * 60), revokedAt: null },
       { id: "demo-phone-1", role: "remote" as const, label: "Skylar's phone", relayEnabled: false, enabled: true, connectorSpkiSha256: "", createdAt: minsAgo(2 * 24 * 60), revokedAt: null },
     ],
   },

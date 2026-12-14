@@ -3,7 +3,8 @@ import { prisma } from "@/lib/db";
 import { hashToken, generateConnectorKey } from "@/lib/auth";
 import { rateLimit, clientIp } from "@/lib/rate-limit";
 import { seedWelcomeIfFirstConnect } from "@/lib/onboarding";
-import { OAUTH_CODE_PURPOSE, OAUTH_SCOPE, oauthCodeKey, readClient, redirectUriRegistered, resourceIsThisServer, s256, validCodeVerifier } from "@/lib/oauth.mjs";
+import { INSTALL_CODE_PURPOSE, OAUTH_CODE_PURPOSE, OAUTH_SCOPE, isBcRemote, oauthCodeKey, readClient, redirectUriRegistered, resourceIsThisServer, s256, validCodeVerifier } from "@/lib/oauth.mjs";
+import { issueInstallGrant } from "@/lib/install-grant";
 import { oauthJson, oauthPreflight, publicOrigin, readBoundedBody } from "@/lib/oauth-http";
 import { AGENT_SCOPE_CONNECTOR } from "@/lib/agent-scope";
 
@@ -65,11 +66,13 @@ export async function POST(req: NextRequest) {
   }
   const client = readClient(clientId);
   if (!client) return oauthJson({ error: "invalid_client" }, 400);
+  // Back Channel Remote (S8): the answer is an install grant, not an access token (below).
+  const install = isBcRemote(client);
 
   // RFC 8707: the authorize step required the resource to be this server. If the
   // client repeats it here, it has to say the same thing.
   const resource = form.get("resource");
-  if (resource && !resourceIsThisServer(resource, publicOrigin(req))) {
+  if (!install && resource && !resourceIsThisServer(resource, publicOrigin(req))) {
     return oauthJson({ error: "invalid_target", error_description: "this server only issues tokens for its own MCP endpoint" }, 400);
   }
 
@@ -82,11 +85,18 @@ export async function POST(req: NextRequest) {
 
   const codeHash = oauthCodeKey({ code, clientId: client.clientId, redirectUri, codeChallenge: s256(verifier) });
   const row = await prisma.exchangeCode.findUnique({ where: { codeHash }, include: { account: true } });
-  if (!row || row.purpose !== OAUTH_CODE_PURPOSE || row.usedAt || row.expiresAt.getTime() < Date.now()) return invalidGrant();
+  if (!row || row.purpose !== (install ? INSTALL_CODE_PURPOSE : OAUTH_CODE_PURPOSE) || row.usedAt || row.expiresAt.getTime() < Date.now()) return invalidGrant();
 
   // Atomic single-use claim — the first request to flip usedAt wins.
   const claim = await prisma.exchangeCode.updateMany({ where: { codeHash, usedAt: null }, data: { usedAt: new Date() } });
   if (claim.count === 0) return invalidGrant();
+
+  if (install) {
+    // The install grant: one single-use, two-minute code per scope the person approved, each carrying the new
+    // installation id. Not a credential: each code is redeemed by its own process at the exchange it already uses.
+    const grant = await issueInstallGrant({ accountId: row.accountId, scopes: (row.scope ?? "").split(" "), deviceName: row.agentName ?? "This device", now: new Date() });
+    return oauthJson(grant);
+  }
 
   const priorAgentCount = await prisma.agentToken.count({ where: { accountId: row.accountId } });
   const accessToken = generateConnectorKey();

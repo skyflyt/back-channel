@@ -46,7 +46,7 @@ import type { AgentToken, AppBridgeDevice, Prisma, RemoteAppSession } from "@pri
 import { prisma } from "@/lib/db";
 // Namespace import on purpose (see lists.ts): route tests replace @/lib/auth with a few named exports.
 import * as auth from "@/lib/auth";
-import { hasFullScope } from "@/lib/agent-scope";
+import { WORKER_CAPABLE_SCOPES, hasFullScope, hasWorkerScope } from "@/lib/agent-scope";
 // Namespace import: route tests stub @/lib/rate-limit with only some exports; a named import of one
 // they left out would fail at link time for every module that loads this one (the MCP route does).
 import * as limits from "@/lib/rate-limit";
@@ -80,6 +80,8 @@ type Outcome = { status?: number; body: Record<string, unknown> };
 const PEOPLE_ONLY = new Set<Op>(["approve", "deny", "resume", "stopAll", "readiness", "confirmPc"]);
 const AGENTS_ONLY = new Set<Op>(["start", "report", "end", "surface", "rotate"]);
 const WRITES = new Set<Op>(["start", "approve", "deny", "resume", "stop", "stopAll", "report", "end", "rotate", "confirmPc"]);
+/** The ops the worker CLI calls as the agent driving a PC (S3): a worker key reaches these and nothing else here. */
+const WORKER_OPS = new Set<Op>(["get", "report", "end", "stop", "rotate"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY = 86_400_000;
 const MAX_BODY = 16 * 1024;
@@ -117,7 +119,7 @@ async function resolveCaller(req: NextRequest, op: Op): Promise<Caller> {
     const ctx = await auth.getAuthContext(authorization);
     if (!ctx) return fail(401, "unauthorized", "Unauthorized");
     if (!ctx.agentTokenId) fail(401, "agent_key_required", "Remote app sessions need a per-agent key. Connect this agent from the Back Channel dashboard.");
-    if (!hasFullScope(ctx)) {
+    if (!hasFullScope(ctx) && !(WORKER_OPS.has(op) && hasWorkerScope(ctx))) {
       fail(403, "not_available_to_connectors", "Remote app sessions need a full agent key. A hosted connector (claude.ai, ChatGPT) can't use apps on your PCs; use an agent that runs on one of your own machines.");
     }
     return { accountId: ctx.account.id, agentId: ctx.agentTokenId };
@@ -131,12 +133,15 @@ async function resolveCaller(req: NextRequest, op: Op): Promise<Caller> {
   return { accountId: account.id, agentId: null };
 }
 
-/** The calling agent, read again inside the transaction: live, same account, full scope. */
-async function liveAgent(tx: Tx, caller: Caller): Promise<AgentToken> {
+/**
+ * The calling agent, read again inside the transaction: live, same account, full scope; or, for the driving agent's
+ * own ops (`worker`: report, end, rotate), a worker key too.
+ */
+async function liveAgent(tx: Tx, caller: Caller, worker = false): Promise<AgentToken> {
   if (!caller.agentId) return fail(401, "agent_key_required", "This is for agents, with their own key.");
   const a = await tx.agentToken.findFirst({ where: { id: caller.agentId, accountId: caller.accountId, revokedAt: null } });
   if (!a) return fail(401, "agent_revoked", "This agent's key has been revoked.");
-  if (a.scope !== "full") fail(403, "not_available_to_connectors", "Remote app sessions need a full agent key.");
+  if (!(worker ? hasWorkerScope(a) : hasFullScope(a))) fail(403, "not_available_to_connectors", "Remote app sessions need a full agent key.");
   return a;
 }
 
@@ -284,7 +289,7 @@ async function resolveExecutor(tx: Tx, accountId: string, me: AgentToken, value:
       hit.length ? `More than one of your agents is called "${value}". Use its id.` : `"${value}" isn't one of your person's connected agents.`);
   }
   const a = hit[0];
-  if (a.scope !== "full") fail(400, "executor_not_allowed", `${a.name} is a hosted connector. Only an agent with a full key, running on one of your person's machines, can drive a PC.`);
+  if (!hasWorkerScope(a)) fail(400, "executor_not_allowed", `${a.name} is a hosted connector. Only an agent with a full or worker key, running on one of your person's machines, can drive a PC.`);
   if (a.id !== me.id && !(a.dispatchEncryptionKey && a.dispatchSigningKey)) {
     fail(400, "executor_not_reachable", `${a.name} isn't set up for Dispatch, so the session can't be handed to it. Leave executor out to drive it yourself, or set that agent up as a Dispatch worker first.`);
   }
@@ -341,7 +346,7 @@ async function registeredPcs(tx: Tx, accountId: string) {
 async function readinessOf(tx: Tx, accountId: string, now: Date) {
   const [agents, pcs] = await Promise.all([
     tx.agentToken.findMany({
-      where: { accountId, revokedAt: null, scope: "full", OR: [{ dispatchEncryptionKey: { not: null }, dispatchSigningKey: { not: null } }, { readinessAt: { not: null } }] },
+      where: { accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES }, OR: [{ dispatchEncryptionKey: { not: null }, dispatchSigningKey: { not: null } }, { readinessAt: { not: null } }] },
       orderBy: { createdAt: "asc" }, take: 100,
     }),
     registeredPcs(tx, accountId),
@@ -391,7 +396,7 @@ async function opConfirmPc({ tx, caller, input, now }: Ctx): Promise<Outcome> {
   const wanted = RD.parseAgentHostName(input.hostName);
   let hostName: string | null = null;
   if (wanted !== null) {
-    const agents = await tx.agentToken.findMany({ where: { accountId: caller.accountId, revokedAt: null, scope: "full", readinessAt: { not: null } }, take: 100 });
+    const agents = await tx.agentToken.findMany({ where: { accountId: caller.accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES }, readinessAt: { not: null } }, take: 100 });
     // Stored as the worker reported it.
     hostName = agents.map((a) => RD.storedReadiness(a.readiness, a.id)?.appbridge.hostName ?? null)
       .find((h): h is string => !!h && h.toLowerCase() === wanted.toLowerCase()) ?? null;
@@ -512,7 +517,7 @@ async function opGet({ tx, caller, now, id, viaTool }: Ctx): Promise<Outcome> {
 async function opRotate({ tx, caller, now, id }: Ctx): Promise<Outcome> {
   const s = await loadSession(tx, caller, id, now);
   if (caller.agentId !== R.executorOf(s)) fail(403, "not_driver", "Only the agent driving this session holds its executor secret.");
-  await liveAgent(tx, caller);
+  await liveAgent(tx, caller, true);
   R.executorSecretRotateCheck(s, now);
   const executorSecret = await handOutExecutorSecret(tx, s, now);
   await audit(tx, s.accountId, "remote_app.executor_secret_rotated", { sessionId: s.id });
@@ -601,7 +606,7 @@ async function opStopAll({ tx, caller, now }: Ctx): Promise<Outcome> {
 async function opReport({ tx, caller, input, now, id }: Ctx): Promise<Outcome> {
   const s = await loadSession(tx, caller, id, now);
   if (caller.agentId !== R.executorOf(s)) fail(403, "not_driver", "Only the agent driving this session records its steps.");
-  await liveAgent(tx, caller);
+  await liveAgent(tx, caller, true);
   const report = R.parseReport(input);
   const recorded = await tx.remoteAppActionLog.count({ where: { sessionId: s.id } });
   const d = R.reportDecision(s, report, now, recorded);
@@ -627,7 +632,7 @@ async function opReport({ tx, caller, input, now, id }: Ctx): Promise<Outcome> {
 
 async function opEnd({ tx, caller, input, now, id }: Ctx): Promise<Outcome> {
   const s = await loadSession(tx, caller, id, now);
-  await liveAgent(tx, caller);
+  await liveAgent(tx, caller, true);
   const summary = R.cleanText(input.summary, { field: "summary", max: R.LIMITS.summary, required: true, singleLine: false })!;
   const evidenceRef = R.parseEvidenceRef(input.evidenceRef) ?? null;
   if (input.finished !== undefined && typeof input.finished !== "boolean") fail(400, "invalid_finished", "finished is true or false");
@@ -828,7 +833,7 @@ export async function remoteTool(req: NextRequest, name: string, args: Input): P
  */
 async function hostSpeaksDesktop(tx: Tx, host: AppBridgeDevice): Promise<boolean> {
   const [agents, pcs] = await Promise.all([
-    tx.agentToken.findMany({ where: { accountId: host.accountId, revokedAt: null, scope: "full", readinessAt: { not: null } }, orderBy: { readinessAt: "desc" }, take: 100 }),
+    tx.agentToken.findMany({ where: { accountId: host.accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES }, readinessAt: { not: null } }, orderBy: { readinessAt: "desc" }, take: 100 }),
     registeredPcs(tx, host.accountId),
   ]);
   const reports = agents.map((a) => RD.storedReadiness(a.readiness, a.id))

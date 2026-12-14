@@ -10,7 +10,7 @@
  * "A PC" but typed into the client still works. The choice only picks which where-to-type line to show.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ADD_CHOICE, ADD_DEVICE_HINT, ANY_CODE_NOTE, CODE_BUTTON, CODE_FOR, WHERE_TO_ENTER, type RemoteRole } from "./remote-copy";
 
 export type AddChoice = "agent" | "host" | "remote";
@@ -32,23 +32,35 @@ export default function AddDevice({ demo, open, choice, onOpen, onChoice }: {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const generation = useRef(0);
+  function resetCode() {
+    ++generation.current;
+    setBusy(false); setMinted(null); setMessage("");
+  }
 
   useEffect(() => { if (!minted) return; const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [minted]);
 
   // `role` is the path the person chose (it picks the where-to-type line); the code itself is minted without one.
   async function mint(role: RemoteRole) {
     setBusy(true); setMessage(""); setMinted(null);
-    const r = await fetch("/api/appbridge/v1/account/device-codes", {
-      method: "POST", credentials: "include", headers: { "content-type": "application/json", "x-bc-csrf": csrf() },
-      body: JSON.stringify(label.trim() ? { label: label.trim() } : {}),
-    });
-    setBusy(false);
-    if (r.ok) { const j = await r.json(); setMinted({ code: j.code, expiresAt: j.expiresAt, role }); setLabel(""); return; }
-    const j = await r.json().catch(() => ({}));
-    setMessage(j.error === "rate_limited" ? "Too many codes this hour. Try again later." : j.error === "email_unverified" ? "Verify your email first." : "Couldn't create a code. Try again.");
+    const request = ++generation.current;
+    try {
+      const r = await fetch("/api/appbridge/v1/account/device-codes", {
+        method: "POST", credentials: "include", headers: { "content-type": "application/json", "x-bc-csrf": csrf() },
+        body: JSON.stringify(label.trim() ? { label: label.trim() } : {}),
+      });
+      const j = await r.json();
+      if (request !== generation.current) return;
+      if (r.ok && typeof j.code === "string" && Number.isFinite(Date.parse(j.expiresAt))) {
+        setNow(Date.now()); setMinted({ code: j.code, expiresAt: j.expiresAt, role }); setLabel("");
+      } else {
+        setMessage(j.error === "rate_limited" ? "Too many codes this hour. Try again later." : j.error === "email_unverified" ? "Verify your email first." : "Couldn't create a code. Try again.");
+      }
+    } catch { if (request === generation.current) setMessage("Couldn't load a code. Check your connection and try again."); }
+    finally { if (request === generation.current) setBusy(false); }
   }
 
-  const close = () => { onOpen(false); onChoice(null); setMinted(null); setMessage(""); };
+  const close = () => { resetCode(); onOpen(false); onChoice(null); };
   const secondsLeft = minted ? Math.max(0, Math.round((new Date(minted.expiresAt).getTime() - now) / 1000)) : 0;
   const deviceRole: RemoteRole | null = choice === "host" ? "host" : choice === "remote" ? "remote" : null;
 
@@ -71,7 +83,7 @@ export default function AddDevice({ demo, open, choice, onOpen, onChoice }: {
           <label className="ds-label" style={{ marginTop: 0 }}>What are you adding?</label>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }} role="group" aria-label="What are you adding?">
             {(["agent", "host", "remote"] as const).map((c) => (
-              <button key={c} className={choice === c ? "ds-btn" : "ds-btn ghost"} onClick={() => { onChoice(c); setMinted(null); setMessage(""); }}>{ADD_CHOICE[c]}</button>
+              <button key={c} aria-pressed={choice === c} className={choice === c ? "ds-btn" : "ds-btn ghost"} onClick={() => { resetCode(); onChoice(c); }}>{ADD_CHOICE[c]}</button>
             ))}
           </div>
 
@@ -84,7 +96,7 @@ export default function AddDevice({ demo, open, choice, onOpen, onChoice }: {
           {deviceRole && (
             <div style={{ marginTop: 12 }}>
               <p className="ds-cardsub">{deviceRole === "host"
-                ? "A PC running Back Channel on your PC. Your phone can reach it, and your agents can use it, once you've typed the code there."
+                ? "Register the computer you want to reach. Its connection guide will show the next step."
                 : "A phone or laptop you reach your PCs from. Install Back Channel on your phone (or the client on a laptop), then type the code there."}</p>
               <label className="ds-label" htmlFor="remote-label">Name (optional)</label>
               <input id="remote-label" className="ds-input" value={label} maxLength={80} placeholder={deviceRole === "host" ? "e.g. Office PC" : "e.g. My phone"} onChange={(e) => setLabel(e.target.value)} style={{ maxWidth: 280, display: "block", marginBottom: 12 }} />

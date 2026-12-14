@@ -207,3 +207,14 @@ test("tools/call: a slow PC answers pending, and bc_vault_result collects it", a
   const again = await mcp(KEY.chat, "tools/call", { name: "bc_vault_result", arguments: { request_id } });
   assert.match(again.result.content[0].text, /^HTTP 404: .*unknown_request/);
 });
+
+test("S3: a PC's worker key serves the vault (worker side) but can never ask it", async () => {
+  tables.agentToken.push({ id: "agent-pcworker", key: "bc_pc_worker_scope", accountId: "acct-a", scope: "worker" });
+  assert.deepEqual(await next("bc_pc_worker_scope"), { status: 200, body: { request: null } });
+  const { vaultCaller } = await import("@/lib/vault");
+  const gate = await vaultCaller(new NextRequest("https://back-channel.app/api/vault/ask", { headers: { authorization: "Bearer bc_pc_worker_scope" } }));
+  assert.ok("refused" in gate, "the asking side is refused");
+  if ("refused" in gate) assert.equal(gate.refused.status, 403);
+  const full = await vaultCaller(new NextRequest("https://back-channel.app/api/vault/ask", { headers: { authorization: `Bearer ${KEY.chat}` } }));
+  assert.ok("caller" in full, "a full key still asks");
+});

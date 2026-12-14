@@ -1,5 +1,7 @@
 "use client";
 
+import { useCountdown } from "./use-countdown";
+
 /**
  * "Secrets on your PCs": the Remote page's card for each PC's secret broker (docs/secrets-epic.md §3.1, §3.3, §3.4).
  *
@@ -75,7 +77,7 @@ function RequestCard({ r, busy, onApprove, onDeny, now, needsPasskey, onPasskeyA
   const left = new Date(r.expiresAt).getTime() - now;
   const who = r.requester?.agent ? `"${r.requester.agent}"${r.requester.session ? ` (session ${r.requester.session.slice(0, 12)})` : ""}` : "an agent";
   return (
-    <div className="ds-item" style={{ display: "block" }}>
+    <div id={`secret-request-${r.id}`} tabIndex={-1} className="ds-item" style={{ display: "block" }}>
       <div className="ds-iname"><Chip tone="acc">Needs your OK</Chip> {who} on {r.machine} wants <strong>{r.name}</strong> ({r.mode}{r.target ? ` → ${r.target}` : ""})</div>
       <div style={{ fontFamily: "var(--ds-mono, monospace)", fontSize: 28, letterSpacing: 6, margin: "10px 0 4px" }} aria-label={`Request code ${r.code.split("").join(" ")}`}>{r.code}</div>
       <p className="ds-fine" style={{ margin: "0 0 8px" }}>Check this code matches the one at the PC or in your phone notification. Approve nothing that shows a different one.</p>
@@ -160,7 +162,6 @@ export default function SecretsCard() {
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [needsPasskey, setNeedsPasskey] = useState<string | null>(null);
-  const [now, setNow] = useState(Date.now());
 
   const load = useCallback(async () => {
     try {
@@ -178,12 +179,12 @@ export default function SecretsCard() {
   // A PC whose broker trusts one of your passkeys can raise a request at any moment, and a request lives about 90 s:
   // every 30 s let one expire unseen (seen 2026-10-20), so look every 5 s while this page is open on the screen.
   const listening = !!data && data.machines.some((m) => m.passkeys.some((p) => p.trusted));
+  const now = useCountdown(waiting);
   useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 1000);
     const refresh = setInterval(() => { if (document.visibilityState === "visible") void load(); }, waiting || working ? 3000 : listening ? 5000 : 30_000);
     const back = () => { if (document.visibilityState === "visible") void load(); };
     document.addEventListener("visibilitychange", back);
-    return () => { clearInterval(tick); clearInterval(refresh); document.removeEventListener("visibilitychange", back); };
+    return () => { clearInterval(refresh); document.removeEventListener("visibilitychange", back); };
   }, [waiting, working, listening, load]);
   // From the phone notification's link (#secrets): bring the card into view.
   useEffect(() => {
@@ -243,7 +244,7 @@ export default function SecretsCard() {
         <>
           <div className="ds-lsec" style={{ paddingLeft: 0 }}>Recent</div>
           {recent.map((r) => (
-            <div key={r.id} className="ds-item" style={{ display: "block" }}>
+            <div key={r.id} id={`secret-request-${r.id}`} tabIndex={-1} className="ds-item" style={{ display: "block" }}>
               <div className="ds-iname">{r.name} on {r.machine}</div>
               <div className="ds-imeta">{({ approved: "Approved here", denied: "Denied here", expired: "Expired", closed: "Answered at the PC" } as Record<string, string>)[r.status] ?? r.status}{r.status === "approved" && r.option !== null && r.options[r.option] ? ` (${r.options[r.option].label})` : ""} · {ago(r.decidedAt ?? r.raisedAt)} · code {r.code}</div>
             </div>

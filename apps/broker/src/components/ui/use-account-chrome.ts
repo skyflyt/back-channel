@@ -56,12 +56,14 @@ const getJson = async (path: string) => {
   try { const r = await fetch(path, { credentials: "include" }); return r.ok ? await r.json() : null; } catch { return null; }
 };
 
-/** Read every Approvals source and count it. Sources that fail count as zero rather than hiding the rest. */
-export async function readWaitingCounts(): Promise<WaitingCounts> {
+/** Only badge the shell when every source needed for the total has answered. */
+export async function readWaitingCounts(): Promise<WaitingCounts | null> {
   const [inbox, sessions, plate, secrets, support, pc] = await Promise.all([
     getJson("/api/inbox"), getJson("/api/account/sessions"), getJson("/api/lists/plate"),
     getJson("/api/secret-broker"), getJson("/api/support/invites"), getJson("/api/remote-app/sessions"),
   ]);
+  if (![inbox?.requests, sessions?.active, plate?.ok_requests, plate?.waiting_on_you, secrets?.requests, pc?.pending].every(Array.isArray)
+    || (support?.available !== false && !Array.isArray(support?.pending))) return null;
   const now = Date.now();
   const len = (v: unknown) => (Array.isArray(v) ? v.length : 0);
   return {
@@ -94,7 +96,8 @@ export function useAccountChrome({ waiting: readWaiting = true, demo = false }: 
 
   const load = useCallback(async () => {
     if (!readWaiting || !me.signedIn) return;
-    setWaiting(waitingTotal(await readWaitingCounts()));
+    const counts = await readWaitingCounts();
+    setWaiting(counts ? waitingTotal(counts) : null);
   }, [readWaiting, me.signedIn]);
 
   useEffect(() => { void load(); }, [load]);

@@ -57,6 +57,72 @@ const KNOWN_DESTINATIONS = new Map([
   ["https://chatgpt.com/connector_platform_oauth_redirect", "ChatGPT"],
 ]);
 
+// ── The first-party client: Back Channel Remote (same-account access S8) ─────
+//
+// `bc-remote` is the AppBridge apps' own sign-in: one sign-in registers the device as a PC, a phone or laptop, and an
+// agent worker. It is static (never registered), public, PKCE S256 and `state` are mandatory, and what its token
+// endpoint answers is not a credential but an INSTALL GRANT: single-use, two-minute, role-pinned codes that each
+// identity redeems at the exchange it already uses (docs/appbridge-remote-access.md, "Sign-in: the install grant").
+//
+// Its redirects: a loopback listener on this computer, http://127.0.0.1:<any port>/callback (RFC 8252 §7.3; the port
+// is not compared; 127.0.0.1 only, never "localhost", which a hosts file can point elsewhere), and the Android App Link
+// https://back-channel.app/app/callback (verified through /.well-known/assetlinks.json).
+export const BC_REMOTE_CLIENT_ID = "bc-remote";
+export const BC_REMOTE_NAME = "Back Channel Remote";
+export const BC_REMOTE_REDIRECTS = Object.freeze(["http://127.0.0.1/callback", "https://back-channel.app/app/callback"]);
+/** The scopes a bc-remote sign-in may ask for, in the order the consent page lists them. */
+export const INSTALL_SCOPES = Object.freeze(["appbridge.host", "appbridge.remote", "agent.worker"]);
+/** What each kind of device may ask for: a phone is only ever a remote; a Mac (for now) only a PC. */
+export const INSTALL_KINDS = Object.freeze({
+  windows: Object.freeze(["appbridge.host", "appbridge.remote", "agent.worker"]),
+  android: Object.freeze(["appbridge.remote"]),
+  mac: Object.freeze(["appbridge.host"]),
+});
+/** ExchangeCode.purpose of a bc-remote authorization code (never redeemable as any other kind of code). */
+export const INSTALL_CODE_PURPOSE = "install";
+/** The life of every code an install grant hands out. */
+export const INSTALL_GRANT_TTL_MS = 2 * 60 * 1000;
+const MAX_DEVICE_NAME_LENGTH = 80;
+
+export const isBcRemote = (client) => !!client && client.clientId === BC_REMOTE_CLIENT_ID;
+
+/**
+ * A device's own name, as the person will see it on the consent page and the dashboard: plain text on one line,
+ * 1 to 80 characters after trimming. No control, format or bidirectional-override characters (they reorder or hide
+ * text); anything else a person might name a PC is kept. null when it isn't acceptable.
+ */
+export function cleanDeviceName(value) {
+  if (typeof value !== "string") return null;
+  if (/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/.test(value)) return null;
+  const s = value.replace(/\s+/g, " ").trim();
+  return s.length >= 1 && s.length <= MAX_DEVICE_NAME_LENGTH ? s : null;
+}
+
+/**
+ * The scopes of a bc-remote request: space-separated, each one known, none twice, at least one, and only what the
+ * device kind may have. Returns the scopes in INSTALL_SCOPES order, or an error description.
+ * @returns {{ ok: true, scopes: string[] } | { ok: false, reason: string }}
+ */
+export function parseInstallScopes(value, kind) {
+  const allowed = INSTALL_KINDS[kind];
+  if (!allowed) return { ok: false, reason: "device_kind is windows, android or mac" };
+  const asked = typeof value === "string" ? value.split(" ").filter((s) => s !== "") : [];
+  if (asked.length === 0) return { ok: false, reason: "scope is one or more of appbridge.host, appbridge.remote, agent.worker" };
+  if (new Set(asked).size !== asked.length) return { ok: false, reason: "scope names a scope twice" };
+  for (const s of asked) {
+    if (!INSTALL_SCOPES.includes(s)) return { ok: false, reason: `unknown scope ${JSON.stringify(s.slice(0, 40))}` };
+    if (!allowed.includes(s)) return { ok: false, reason: `a ${kind} device can't ask for ${s}` };
+  }
+  return { ok: true, scopes: INSTALL_SCOPES.filter((s) => asked.includes(s)) };
+}
+
+/** The scopes the person left ticked on the consent page: a non-empty subset of what was asked, or null. */
+export function grantedInstallScopes(asked, ticked) {
+  if (!Array.isArray(ticked) || ticked.length === 0 || ticked.length > INSTALL_SCOPES.length) return null;
+  if (!ticked.every((s) => typeof s === "string" && asked.includes(s)) || new Set(ticked).size !== ticked.length) return null;
+  return INSTALL_SCOPES.filter((s) => ticked.includes(s));
+}
+
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 
 // ── Metadata (RFC 9728 protected resource, RFC 8414 authorization server) ────
@@ -210,6 +276,7 @@ export function registerClient(body, nowSec = Math.floor(Date.now() / 1000)) {
  * @returns {{ clientId: string, name: string, redirectUris: string[] } | null}
  */
 export function readClient(clientId) {
+  if (clientId === BC_REMOTE_CLIENT_ID) return { clientId: BC_REMOTE_CLIENT_ID, name: BC_REMOTE_NAME, redirectUris: [...BC_REMOTE_REDIRECTS], firstParty: true };
   if (typeof clientId !== "string" || !clientId.startsWith(CLIENT_ID_PREFIX) || clientId.length > MAX_CLIENT_ID_LENGTH) return null;
   let data;
   try {
@@ -295,7 +362,8 @@ export function redirectWith(redirectUri, params) {
  *                               becomes an open redirector. Show the reason.
  *
  * @typedef {{ kind: "known" | "loopback" | "unknown" | "invalid", host: string, label: string }} Destination
- * @typedef {{ ok: true, client: { clientId: string, name: string, redirectUris: string[] }, redirectUri: string, state: string, codeChallenge: string, destination: Destination }
+ * @typedef {{ scopes: string[], deviceName: string, deviceKind: "windows" | "android" | "mac" }} InstallRequest
+ * @typedef {{ ok: true, client: { clientId: string, name: string, redirectUris: string[], firstParty?: boolean }, redirectUri: string, state: string, codeChallenge: string, destination: Destination, install?: InstallRequest }
  *   | { ok: false, fatal: string, redirect?: undefined }
  *   | { ok: false, redirect: string, fatal?: undefined }} AuthorizeCheck
  * @param {Record<string, unknown>} q
@@ -314,7 +382,10 @@ export function validateAuthorizeRequest(q, origin) {
   }
 
   const state = get("state");
-  const destination = describeDestination(redirectUri);
+  // bc-remote's App Link is a known destination for bc-remote only: any other client naming it is an unknown site.
+  const destination = isBcRemote(client) && redirectUri === BC_REMOTE_REDIRECTS[1]
+    ? { kind: "known", host: "back-channel.app", label: "the Back Channel app on your phone" }
+    : describeDestination(redirectUri);
   /**
    * A malformed request is reported back to the client's redirect — but only
    * when that redirect is a known app or this computer. The client_id is
@@ -332,6 +403,19 @@ export function validateAuthorizeRequest(q, origin) {
   if (get("code_challenge_method") !== "S256") return fail("invalid_request", "PKCE with code_challenge_method=S256 is required");
   if (!validCodeChallenge(get("code_challenge"))) return fail("invalid_request", "code_challenge is missing or malformed");
   if (state.length > 1024) return fail("invalid_request", "state is too long");
+
+  // Back Channel Remote: `state` is mandatory, and the request says which device this is and what it may become.
+  // It takes no `resource`: what it gets is an install grant, not a token for the MCP endpoint.
+  if (isBcRemote(client)) {
+    if (!state) return fail("invalid_request", "state is required");
+    const kind = get("device_kind");
+    if (!Object.prototype.hasOwnProperty.call(INSTALL_KINDS, kind)) return fail("invalid_request", "device_kind is windows, android or mac");
+    const deviceName = cleanDeviceName(get("device_name"));
+    if (!deviceName) return fail("invalid_request", "device_name is 1 to 80 characters of plain text");
+    const scopes = parseInstallScopes(get("scope"), kind);
+    if (!scopes.ok) return fail("invalid_scope", scopes.reason);
+    return { ok: true, client, redirectUri, state, codeChallenge: get("code_challenge"), destination, install: { scopes: scopes.scopes, deviceName, deviceKind: kind } };
+  }
 
   // RFC 8707: the client must say which resource the token is for, and it must be this one.
   if (!get("resource")) return fail("invalid_target", "the resource parameter is required");

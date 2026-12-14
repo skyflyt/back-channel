@@ -106,6 +106,14 @@ test("a connector-scoped key (minted by OAuth) is refused every dispatch operati
   // The other agents on the account, with full keys, are unaffected.
   assert.equal((await run("tasks", undefined, ids[1])).status, 200);
 });
+test("S3: a PC's worker key reaches every dispatch operation, like a full key", async () => {
+  agents[0].scope = "worker"; agents[1].scope = "worker";
+  for (const op of ["tasks", "agents"]) assert.equal((await run(op)).status, 200, op);
+  const claimed = await submitClaim();
+  assert.ok(claimed, "a worker submits to and claims from another worker");
+  Object.assign(agents[0], { dispatchEncryptionKey: null, dispatchSigningKey: null, dispatchName: null });
+  assert.equal((await run("enroll", { name: "Worker", encryptionKey, signingKey })).status, 200, "a worker key enrols");
+});
 test("enrollment validates algorithms, is idempotent and cannot rotate keys", async () => {
   Object.assign(agents[0], { dispatchEncryptionKey: null, dispatchSigningKey: null, dispatchName: null });
   assert.equal((await run("enroll", { name: "Worker", encryptionKey: signingKey, signingKey })).status, 400);

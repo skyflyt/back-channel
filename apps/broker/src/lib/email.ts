@@ -210,6 +210,32 @@ export async function sendKeyRotatedEmail(to: string, handle: string): Promise<b
 }
 
 /**
+ * A new device or worker key on the account (same-account access S7): what it is, its name and when. Never an IP, a
+ * key or a code. Sent for every new device registration and every worker key, however it was made.
+ */
+export async function sendNewDeviceEmail(args: { to: string; handle: string; what: "pc" | "remote" | "worker"; label: string; at: Date; held: boolean }): Promise<boolean> {
+  const resend = client();
+  if (!resend) { console.log(`[new-device] (log-only) to=${args.handle} what=${args.what}`); return false; }
+  const noun = args.what === "pc" ? "PC" : args.what === "remote" ? "phone or laptop" : "agent worker on a PC";
+  const subject = `A new ${noun} was added to your Back Channel account`;
+  const when = args.at.toUTCString();
+  const hold = args.held ? " It can't unlock your PCs until you approve it from a device you already use, or on the Devices page with your passkey." : "";
+  const html = `
+<!doctype html>
+<html><body style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;max-width:560px;margin:40px auto;padding:0 24px;line-height:1.6">
+  <h2 style="font-size:22px;margin:0 0 16px">A new ${escapeHtml(noun)} was added</h2>
+  <p><strong>${escapeHtml(args.label)}</strong> was added to <strong>${escapeHtml(args.handle)}</strong> on ${escapeHtml(when)}.${escapeHtml(hold)}</p>
+  <p style="font-size:14px;color:#64748b">If this was you, you're all set. <strong>If it wasn't</strong>, remove it on the Devices page at <a href="${APP_URL}/account/remote">${APP_URL}/account/remote</a> and recover your account at <a href="${APP_URL}/login">${APP_URL}/login</a>.</p>
+</body></html>`.trim();
+  const text = `A new ${noun}, ${args.label}, was added to ${args.handle} on ${when}.${hold} If this wasn't you, remove it at ${APP_URL}/account/remote and recover your account at ${APP_URL}/login.`;
+  try {
+    const res = await resend.emails.send({ from: FROM, to: [args.to], subject, html, text });
+    if (res.error) { console.error("Resend error (new-device):", res.error); return false; }
+    return true;
+  } catch (e) { console.error("Resend send failed (new-device):", e instanceof Error ? e.message : e); return false; }
+}
+
+/**
  * Send an account-dashboard sign-in link. The token is a view-token; the link
  * hits /api/auth/view-verify which sets the browser session cookie and lands
  * the user on /account. Same provider/log-fallback behavior as the others.

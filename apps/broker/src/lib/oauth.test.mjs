@@ -249,3 +249,32 @@ test("redirectWith: appends to the redirect's own query, skips empty values, enc
   assert.equal(u.searchParams.get("code"), null);
   assert.equal(u.hash, "");
 });
+
+// ── Back Channel Remote (same-account access S8) ────────────────────────────
+
+test("bc-remote: a static public client; 127.0.0.1 on any port at /callback and the App Link, nothing else", async () => {
+  const { readClient, redirectUriRegistered, BC_REMOTE_CLIENT_ID } = await import("./oauth.mjs");
+  const c = readClient(BC_REMOTE_CLIENT_ID);
+  assert.equal(c.name, "Back Channel Remote");
+  assert.equal(c.firstParty, true);
+  for (const ok of ["http://127.0.0.1:8080/callback", "http://127.0.0.1/callback", "https://back-channel.app/app/callback"]) assert.equal(redirectUriRegistered(c.redirectUris, ok), true, ok);
+  for (const bad of ["http://localhost:8080/callback", "http://[::1]:8080/callback", "http://127.0.0.1:8080/other", "http://127.0.0.1:8080/callback?a=1", "https://back-channel.app/app/callback/x"]) {
+    assert.equal(redirectUriRegistered(c.redirectUris, bad), false, bad);
+  }
+  assert.equal(readClient("bc-remote2"), null);
+});
+
+test("bc-remote: device names are 1 to 80 characters of plain text; scopes are a known, non-repeating subset for the device kind", async () => {
+  const { cleanDeviceName, parseInstallScopes, grantedInstallScopes } = await import("./oauth.mjs");
+  assert.equal(cleanDeviceName("  Shop   PC "), "Shop PC");
+  for (const bad of ["", " ", "x".repeat(81), "a\u0000b", "a‮b", "a​b", "a\nb", 5, null]) assert.equal(cleanDeviceName(bad), null, JSON.stringify(bad));
+  assert.deepEqual(parseInstallScopes("agent.worker appbridge.host", "windows"), { ok: true, scopes: ["appbridge.host", "agent.worker"] });
+  assert.equal(parseInstallScopes("appbridge.host", "android").ok, false);
+  assert.equal(parseInstallScopes("appbridge.remote", "mac").ok, false);
+  assert.equal(parseInstallScopes("appbridge.host appbridge.host", "windows").ok, false);
+  assert.equal(parseInstallScopes("", "windows").ok, false);
+  assert.equal(parseInstallScopes("appbridge.host", "toaster").ok, false);
+  assert.deepEqual(grantedInstallScopes(["appbridge.host", "agent.worker"], ["agent.worker"]), ["agent.worker"]);
+  assert.equal(grantedInstallScopes(["appbridge.host"], []), null);
+  assert.equal(grantedInstallScopes(["appbridge.host"], ["appbridge.remote"]), null);
+});

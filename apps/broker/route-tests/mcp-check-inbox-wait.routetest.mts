@@ -30,7 +30,7 @@ before(() => {
   mock.module("@/lib/auth", {
     namedExports: {
       getAuthContext: async (header: string | null) =>
-        header === "Bearer good" ? { account: ACCOUNT, agentTokenId: null } : null,
+        header === "Bearer good" ? { account: ACCOUNT, agentTokenId: null, scope: "connector" } : header === "Bearer worker" ? { account: ACCOUNT, agentTokenId: "agt-w", scope: "worker" } : null,
     },
   });
   mock.module("@/lib/db", { namedExports: { prisma: {} } });

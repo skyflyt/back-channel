@@ -84,6 +84,10 @@ for (const f of files) {
     process.exit(1);
   }
   const buf = readFileSync(f.path); // raw bytes -- must match what the routes serve
+  if (buf.includes("\r\n")) {
+    console.error(`[generate-skill-manifest] ${f.key} has Windows line endings. Save the skill with LF or build from a fresh checkout before generating the integrity manifest.`);
+    process.exit(1);
+  }
   const hash = sha256Hex(buf);
   // sha256sum-compatible format: "<hash>  <name>" (two spaces, text mode)
   lines.push(`${hash}  ${f.key}`);

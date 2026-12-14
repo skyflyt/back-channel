@@ -79,6 +79,36 @@ delivery without rerunning work. Sender-side result processing uses a locally
 configured continuation profile and marks result consumption durably before
 launch; interrupted continuations require explicit recovery, not blind replay.
 
+### The worker key (same-account access S3, 2026-12-14)
+
+A worker connected with the dashboard's **Connect a worker on a PC** code gets a key with scope `worker`, not a full
+key: it reaches exactly the routes the worker CLI calls and nothing else, and every other route refuses it (fail-closed:
+only routes that name `worker` admit it). It reaches:
+
+- `/api/dispatch/*` (enrol, list agents, send, list and claim tasks, heartbeat, result, reject, cancel);
+- `PUT /api/agents/self/readiness` and `POST /api/agents/self/secret-broker/sync`;
+- `GET /api/inbox/check` (the doorbell);
+- the remote app session calls a worker makes as the session's executor: get, report actions, end, stop, rotate;
+- the Lists calls `run --lists` makes: plate, get and update a task, claim, release, done, add an entry;
+- the vault worker side: `GET /api/vault/worker/next`, `POST /api/vault/worker/result`;
+- `DELETE /api/agents/self` (any key may revoke itself).
+
+It never reaches the MCP endpoint (so no `bc_dashboard_link`), the dashboard sign-in link (`view-token-self`),
+minting or rotating keys or connect codes, vault grants, OAuth consent, the setup prompt, starting or listing remote app
+sessions, or any thread, invite or session route. A worker code is minted with `POST /api/auth/exchange-code
+{ agent_name, scope: "worker" }`; the exchange reply is unchanged.
+
+Older workers have full keys. The Devices page marks a full key that reports readiness or is enrolled for Dispatch
+as **Re-issue needed**. Re-issuing: get a worker code there, run `install-dispatch-worker.ps1` again on that PC and
+enter it. The installer redeems it and runs `back-channel-worker rekey`, which enrols the new key with the same
+identity keys, saves it, then revokes the old key with the old key (`DELETE /api/agents/self`). The worker's agent id
+changes, so a peer that pinned the old id runs `trust` again; its keys do not change.
+
+The AppBridge sign-in (S8) installs the worker without asking anything. Its install grant's `workerCode` is passed to
+`install-dispatch-worker.ps1 -CodeFromStdin` on standard input only, never on the command line, in an environment
+variable or in a file. The `BackChannel-Worker` task runs the bundle's hidden launcher (`launcher/run-hidden.js`
+under `wscript.exe`), not `powershell.exe`, so no console window flashes.
+
 ## The `remote-app` profile
 
 A payload with `profile: "remote-app"` hands an approved remote app session to the worker on that PC

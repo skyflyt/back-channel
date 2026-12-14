@@ -63,15 +63,32 @@ then `Start-ScheduledTask -TaskName 'BackChannel-Worker'`. Without that option,
 run the printed `run-worker.ps1` launcher after setup. The bootstrap does not
 start an incomplete worker or hold its setup lock.
 
-`-Vault` and `-Lists` make the launcher, and so the task, run the worker with
-`run --vault` and `--lists`; without them it runs Dispatch only and never answers
-vault reads. Running the bootstrap again keeps the modes the launcher already has.
+`-Vault` and `-Lists` make the task, and the manual launcher, run the worker with `run --vault` and `--lists`; without
+them it runs Dispatch only and never answers vault reads. Running the bootstrap again keeps the modes the install
+already has.
 
-The task runs `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File run-worker.ps1` (the
-Windows default policy refuses `-File` otherwise). The launcher starts `run --parent-pid <its own PID>`, so stopping
-the task, which ends the launcher, also stops the worker within about 5 seconds. Running the bootstrap again updates
-an install: it stops a running worker (`stop`), installs the new launcher and task action (keeping the task's
+The task runs the bundle's hidden launcher, `launcher/run-hidden.js`, with
+`wscript.exe //B //NoLogo //E:JScript run-hidden.js <node.exe> <cli.mjs> <state>`. wscript is a windowed program, so
+no console window flashes at logon, as it did with the old `powershell.exe` action. The launcher is JScript, because
+Windows is retiring VBScript. It starts the worker with no window as `run --parent-pid parent` (plus `--vault` or `--lists` when installed with them) and waits for it.
+`parent` means the process that started the worker, which is the launcher, so stopping the task (which ends the
+launcher) also stops the worker within about 5 seconds. The launcher is listed in the bundle manifest and checked by
+hash like every other file. `run-worker.ps1` is still written, to start the worker by hand. Running the bootstrap
+again updates an install: it stops a running worker (`stop`), installs the new task action (keeping the task's
 schedule and enabled state), and starts the task again if the worker was running.
+
+`-CodeFromStdin` makes the bootstrap non-interactive. The AppBridge console's sign-in uses it, passing the worker code
+from its install grant. It reads one line from **standard input** (`BCX-XXXX-XXXX`) and asks nothing. The code is
+never taken from the command line, an environment variable or a file. A first install initializes with the code; an
+existing install re-issues its key with it (`rekey`). Run it as `powershell -NoProfile -ExecutionPolicy Bypass -File
+install-dispatch-worker.ps1 -CodeFromStdin` with the code written to its stdin.
+
+The code is a **worker code** ("Connect a worker on a PC" on the dashboard): it mints a `worker` key, which reaches
+only the routes this CLI calls and can never sign in to the dashboard or mint keys. A worker set up before worker
+keys holds a full key. To re-issue it, run the bootstrap again and enter a code from **Re-issue** on that worker's row
+(press Enter instead to keep the current key). The bootstrap runs `rekey`: the new key is enrolled with the same
+public keys and saved, then the old key revokes itself (`DELETE /api/agents/self`). The agent id is new, so a PC that
+pinned this worker's old id must `trust` its new peer JSON again; its own keys and fingerprint are unchanged.
 
 `stop` ends the worker running on this state directory and prints `{ "stopped": true, "wasRunning": true|false }`.
 It first checks that the process in `worker.lock` is a node running this CLI's `run` for this `--state` (another
