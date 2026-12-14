@@ -1019,3 +1019,28 @@ test("list and plate views carry each worked task's latest progress and blocked 
   const plate = ok(await rest("GET", "/plate", as(A1)));
   assert.equal(plate.doing.find((x: Row) => x.id === t.id)?.last_progress?.text, "Renewed in portal");
 });
+test("S3: a PC's worker key works the tasks its tools reach (plate, get, update, claim, release, done, comment) and nothing else", async () => {
+  state.db.agentToken.find((a: Row) => a.id === A2)!.scope = "worker";
+  const id = await makeList("Work", [A1, A2]);
+  const t = await addTask(id, as(A1), { title: "Back up the shop PC" });
+  ok(await rest("GET", "/plate", as(A2)));
+  ok(await rest("GET", `/tasks/${t.id}`, as(A2)));
+  ok(await claim(t.id, as(A2)));
+  ok(await rest("PATCH", `/tasks/${t.id}`, as(A2), { progress: "Copying" }));
+  ok(await rest("POST", `/tasks/${t.id}/entries`, as(A2), { kind: "comment", text: "Halfway" }));
+  ok(await rest("POST", `/tasks/${t.id}/release`, as(A2), { reason: "Back after lunch" }));
+  ok(await claim(t.id, as(A2)));
+  ok(await rest("POST", `/tasks/${t.id}/done`, as(A2), { summary: "Backed up." }));
+  // Everything else on lists is an agent's or the person's, never the worker key's.
+  for (const [method, path, body] of [["GET", "", undefined], ["POST", "", { name: "Mine" }], ["GET", `/${id}`, undefined], ["POST", `/${id}/tasks`, { title: "More" }],
+    ["GET", "/search?q=x", undefined], ["GET", `/tasks/${t.id}/entries`, undefined]] as const) {
+    refused(await rest(method, path, as(A2), body), 403, "not_allowed", `${method} ${path}`);
+  }
+  // A scope added later reaches nothing.
+  state.db.agentToken.find((a: Row) => a.id === A2)!.scope = "something-new";
+  refused(await rest("GET", "/plate", as(A2)), 403, "not_allowed");
+  // The dashboard shows a worker key as running on the person's machine, not hosted.
+  state.db.agentToken.find((a: Row) => a.id === A2)!.scope = "worker";
+  const view = ok(await rest("GET", `/${id}`, SKYLAR));
+  assert.equal(view.your_agents.find((a: Row) => a.id === A2).hosted, false);
+});

@@ -1120,3 +1120,26 @@ test("step-up: the whole ceremony through /api/account/passkeys (WebAuthn faked 
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.deepEqual(tables.accountAudit.map(a => a.eventType), ["remote_app.requested", "step_up.confirmed", "remote_app.approved"]);
 });
+
+test("S3: a PC's worker key drives a session it was handed (get, steps, executor secret, end) and the PC's lease is admitted; it never starts, lists or asks for machines", async () => {
+  tables.agentToken.find(a => a.id === A.exec)!.scope = "worker";
+  const id = await startApproved({ executor: A.exec });
+  const seen = await api("GET", `sessions/${id}`, { as: KEY.exec });
+  assert.equal(seen.status, 200); assert.match(seen.body.session.executorSecret, SECRET);
+  assert.equal((await step(id, { action: "invoke", target: "Save", outcome: "ok" })).status, 200);
+  assert.equal((await api("POST", `sessions/${id}/executor-secret`, { as: KEY.exec })).status, 200);
+  assert.equal((await agentLease(id)).status, 200, "the PC's agent lease admits a worker key as the agent driving");
+  for (const [method, path, body] of [["POST", "sessions", startBody({})], ["GET", "sessions", undefined], ["GET", "machines", undefined]] as const) {
+    const r = await api(method, path, { as: KEY.exec, body });
+    assert.equal(r.status, 403, `${method} ${path}`); assert.equal(r.body.error, "not_available_to_connectors");
+  }
+  const ended = await api("POST", `sessions/${id}/end`, { as: KEY.exec, body: { summary: "Entered the invoices." } });
+  assert.equal(ended.status, 200, JSON.stringify(ended.body));
+  // A session whose ASKING agent holds a worker key never admits a lease: only a full key starts one.
+  const { agentsAdmit } = await import("@/lib/remote-app/rules.mjs");
+  const live = (id: string, scope: string) => ({ id, accountId: "acct-a", revokedAt: null, scope });
+  const s = { agentTokenId: A.starter, executorAgentId: A.exec, accountId: "acct-a" };
+  assert.equal(agentsAdmit(s, [live(A.starter, "full"), live(A.exec, "worker")]), true);
+  assert.equal(agentsAdmit(s, [live(A.starter, "worker"), live(A.exec, "worker")]), false);
+  assert.equal(agentsAdmit({ ...s, executorAgentId: null }, [live(A.starter, "worker")]), false, "a worker key driving its own session was never started by a full key");
+});

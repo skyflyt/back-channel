@@ -92,7 +92,7 @@ export function NewListForm({ onCreated, onCancel }: { onCreated: (id: string) =
         setAgents(mine);
         // Pre-tick agents the person runs themselves that were active in the last 30 days.
         // Hosted apps (claude.ai, ChatGPT connectors) start unticked.
-        setPicked(new Set(mine.filter((a) => a.scope === "full" && a.last_used_at && Date.now() - new Date(a.last_used_at).getTime() < 30 * DAY).map((a) => a.id)));
+        setPicked(new Set(mine.filter((a) => (a.scope === "full" || a.scope === "worker") && a.last_used_at && Date.now() - new Date(a.last_used_at).getTime() < 30 * DAY).map((a) => a.id)));
       })
       .catch(() => { if (live) setAgents([]); });
     return () => { live = false; };
@@ -160,7 +160,7 @@ export function NewListForm({ onCreated, onCancel }: { onCreated: (id: string) =
       {agents?.length === 0 && <p className="ds-fine" style={{ margin: "4px 0" }}>No agents connected yet. You can give them access later in the list&apos;s settings.</p>}
       {agents?.map((a) => {
         const act = agentActivity(a.last_used_at);
-        const hosted = a.scope !== "full";
+        const hosted = a.scope !== "full" && a.scope !== "worker";
         return (
           <label key={a.id} className="ds-check">
             <input type="checkbox" checked={picked.has(a.id)} onChange={() => toggle(a.id)} />

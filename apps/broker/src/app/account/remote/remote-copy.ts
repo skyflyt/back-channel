@@ -93,3 +93,31 @@ export function connectionStatus(pc: { enabled: boolean; relayEnabled: boolean; 
 
 /** The fallback name of an unlabelled device, by role. */
 export const ROLE_NOUN: Readonly<Record<RemoteRole, string>> = Object.freeze({ host: "PC", remote: "Phone or laptop" });
+
+// ── Unlock held until approved (S5) and pin history (S6) ────────────────────
+
+/** A phone or laptop that signed in through the app and can't unlock PCs until approved. */
+export const UNLOCK_HELD_NOTE = "Waiting for approval: this device was added by signing in, and it can't unlock your PCs until you approve it here (with your passkey) or from a phone or laptop you already use.";
+/** What the approve button says it did, or why it couldn't. */
+export const UNLOCK_APPROVED = (name: string) => `${name} can unlock your PCs now.`;
+export const UNLOCK_NEEDS_PASSKEY = "Approving a device here needs a passkey on your account. Add one under Passkeys in your settings, or approve it from a phone or laptop you already use.";
+/** A PC whose identity fingerprint changed: phones that pinned the old one will ask before trusting it again. */
+export const fingerprintChangedLine = (when: string) =>
+  `Fingerprint changed on ${when}. If you didn't reinstall Back Channel on this PC or reset its identity then, revoke it and check the PC.`;
+
+// ── Worker keys (same-account access S3) ─────────────────────────────────────
+
+/** The name a worker code gives the key it mints, until the person renames it. */
+export const WORKER_DEFAULT_NAME = "PC worker";
+/** Why an older worker shows "Re-issue needed": its key is a full key, which could sign in to the dashboard as you. */
+export const REISSUE_NOTE = "This PC's worker has a full key, which could sign in to your dashboard as you. Re-issue it as a worker key: get a code with Re-issue, then run install-dispatch-worker.ps1 again on that PC and enter the code. The old key is revoked once the new one works.";
+/** The steps that go with a new worker code. The code is typed into the installer on the PC, never into a chat. */
+export const WORKER_CONNECT_STEPS = (code: string) =>
+  `On the PC: run install-dispatch-worker.ps1 from the worker bundle in PowerShell, and when it asks, enter ${code}\nThe worker gets a worker key: it runs your agents' work on that PC and can't sign in to your dashboard.`;
+/** The steps that go with a re-issue code. */
+export const WORKER_REISSUE_STEPS = (code: string) =>
+  `On that PC: run install-dispatch-worker.ps1 again in PowerShell, and when it asks for a worker code, enter ${code}\nThe worker swaps in a worker key and revokes its old full key. Its agent id changes, so a PC that pinned the old id trusts it again.`;
+/** A worker on a PC (it reports readiness or is enrolled for Dispatch) whose key is still full. */
+export function needsReissue(agent: { id: string; scope?: string | null }, workerIds: ReadonlySet<string>): boolean {
+  return agent.scope === "full" && workerIds.has(agent.id);
+}

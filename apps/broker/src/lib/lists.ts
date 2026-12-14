@@ -39,6 +39,7 @@ import { prisma } from "@/lib/db";
 // wholesale with a few named exports, and a named import of anything they left
 // out would fail at link time for every module that loads this one.
 import * as auth from "@/lib/auth";
+import { hasConnectorRouteScope, hasWorkerScope } from "@/lib/agent-scope";
 import * as email from "@/lib/email";
 import { rateLimit } from "@/lib/rate-limit";
 import { isSerializationFailure, withSerializableRetry } from "@/lib/serializable";
@@ -84,11 +85,19 @@ const peopleOnly = (what: string) => fail(403, "people_only", `Only a person, in
 
 // ── auth ────────────────────────────────────────────────────────────────────
 
-async function resolveCaller(req: NextRequest): Promise<Caller> {
+/** The list ops the worker's own tools use (packages/worker/src/lists.mjs): a worker key reaches these and nothing else (S3). */
+const WORKER_OPS = new Set<ListsOp>(["plate", "getTask", "updateTask", "claim", "release", "done", "addEntry"]);
+
+async function resolveCaller(req: NextRequest, op: ListsOp): Promise<Caller> {
   const authorization = req.headers.get("authorization");
   if (authorization) {
     const ctx = await auth.getAuthContext(authorization);
     if (!ctx) return fail(401, "unauthorized", "Unauthorized");
+    // Fail closed on scope: a full key or a connector (the bc_task* tools) reaches every agent op; a PC's worker key
+    // only the ones its tools use; any other scope, nothing.
+    if (!hasConnectorRouteScope(ctx) && !(WORKER_OPS.has(op) && hasWorkerScope(ctx))) {
+      return fail(403, "not_allowed", "This agent key can't do that on lists.");
+    }
     // Fail closed: a bearer key must be a specific agent. Treating one with no
     // agent identity as the person would hand it people-only powers (review,
     // deciding which agents work a list).
@@ -758,7 +767,7 @@ async function opGetList({ tx, caller, input, now, touched }: Ctx) {
     ]);
     result.your_agents = (agents as Row[]).map((a) => ({
       id: a.id, name: a.name, runtime_type: a.runtimeType ?? null, last_used_at: a.lastUsedAt ? new Date(a.lastUsedAt).toISOString() : null,
-      hosted: a.scope !== "full", access: (grants as Row[]).find((g) => g.agentTokenId === a.id)?.access ?? "none",
+      hosted: !hasWorkerScope(a), access: (grants as Row[]).find((g) => g.agentTokenId === a.id)?.access ?? "none",
     }));
   }
   return result;
@@ -1415,7 +1424,7 @@ const OPS: Record<ListsOp, (ctx: Ctx) => Promise<unknown>> = {
  */
 export async function lists(req: NextRequest, op: ListsOp, inputOrReader: Input | (() => Promise<Input>)): Promise<NextResponse> {
   try {
-    const caller = await resolveCaller(req);
+    const caller = await resolveCaller(req, op);
     const write = WRITES.has(op);
     const limit = rateLimit(write ? "lists-write" : "lists-read", caller.agentId ?? caller.accountId, write ? 60 : 240, 60_000);
     if (!limit.ok) {

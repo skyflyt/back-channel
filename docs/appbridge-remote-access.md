@@ -87,7 +87,9 @@ All routes are under `/api/appbridge/v1`.
 | Route | Request | Response |
 |---|---|---|
 | `POST /account/device-codes` | `{ role?: "host"\|"remote"\|"any", label? }` | `{ code: "ABD-XXXX-XXXX", expiresAt }`, one-use, 10 minutes. Needs a verified email. No `role` (or `"any"`) mints a code any device can redeem; a pinned role refuses the other at the exchange. |
-| `GET /account/devices` | — | `{ rollout, entitled, devices: [{ id, role, label, relayEnabled, enabled, connectorSpkiSha256, createdAt, revokedAt }] }` |
+| `GET /account/devices` | — | `{ rollout, entitled, devices: [{ id, role, label, relayEnabled, enabled, connectorSpkiSha256, createdAt, revokedAt }] }` (a PC also has `routePublishedAt` and `accountPairing`). Unchanged by v2. |
+| `GET /account/devices?v=2` | — | v1 with exactly two more members on every device, last: `unlockHeld` (a phone or laptop waiting for unlock approval; always `false` for a PC) and `fingerprintChangedAt` (a PC whose identity pin changed: when the current pin was first seen; else `null`). Any other `v` is `400 invalid_request`. The Devices page reads this. See **Unlock held until approved** and **Pin history** below. |
+| `POST /account/devices/{id}/approve-unlock` | `{}` | `204`. Approves unlock for a held phone or laptop of this account (`404` for anything else; an approved one stays approved). Needs the passkey step-up `approve_unlock` for exactly that device id (`403 passkey_required` / `step_up_required`), and always needs it: with `APPROVAL_STEP_UP=off` this is `403 step_up_off` (approve from an approved device instead). |
 | `DELETE /account/devices/{id}` | — | `204`. In one transaction: revokes the device and its credentials, withdraws its pairings and deletes its live leases (as host or remote), so the relay's next renewal is `404` and a live session ends within about a minute. |
 | `GET /account/connections` | — | `{ connections: [{ hostDeviceId, remoteDeviceId, at }] }`, connection attempts in the last 7 days |
 | `PUT /admin/entitlements` | `{ handle, active }` | Admin only, dashboard session only. |
@@ -109,7 +111,10 @@ All routes are under `/api/appbridge/v1`.
 | `PUT /hosts/self/relay` | `appbridge.host.relay` | `{ enabled }` | `{ enabled }`. Off never touches pairings. |
 | `PUT /hosts/self/pairings/{enrollmentId}` | `appbridge.host.relay` | `{ remoteDeviceId, enrol? }` (`enrol: true` only from the PC's account path) | `204`. Idempotent; a withdrawn enrollment is never revived (`409`). Host devices only (`403 scope` otherwise, whatever the credential's scopes). |
 | `PUT /hosts/self/route` | `appbridge.host.relay` | `{ identitySpkiSha256, descriptor, lanEndpoint?, accountPairing }` | `{ published, accountPairing }`. Account pairing (below): the PC publishes its inner-TLS pin, its signed route descriptor (verified here: the embedded key hashes to the pin, the signature holds, `targetId` is this device; else `400 route_key_mismatch` / `route_signature` / `route_target`) and its owner's switch. Host devices only. |
-| `GET /hosts/self/remotes` | `appbridge.host.relay` | — | `{ remotes: [{ deviceId, label, connectorSpki, connectorSpkiSha256, registeredAt }] }`: the account's live phones and the connector key registered for each, for the PC to check an account-pairing challenge against. Host devices only. |
+| `GET /hosts/self/remotes` | `appbridge.host.relay` | — | `{ remotes: [{ deviceId, label, connectorSpki, connectorSpkiSha256, registeredAt }] }`: the account's live phones and the connector key registered for each, for the PC to check an account-pairing challenge against. Host devices only. Unchanged by v2. |
+| `GET /hosts/self/remotes?v=2` | `appbridge.host.relay` | — | `{ remotes: [{ deviceId, label, connectorSpki, connectorSpkiSha256, registeredAt, installationId, unlockHeld }] }`: v1 plus, last, the remote's installation (`null` for one registered by a code) and whether its unlock is still held. A PC should not let a held remote unlock it. Any other `v` is `400 invalid_request`. Host devices only. |
+| `GET /devices/self/unlock-requests` | `appbridge.relay.pass` | — | `{ requests: [{ deviceId, label, registeredAt }] }`: the account's phones and laptops waiting for unlock approval, oldest first. Remote devices only (`403 scope`); a caller that is itself held gets `403 unlock_held`. |
+| `POST /devices/self/unlock-requests/{deviceId}/approve` | `appbridge.relay.pass` | — | `204`. An approved phone or laptop approves a held one of the same account (`404` for any other id; approving an approved one changes nothing). `403 unlock_held` from a held caller, so a held device never approves itself. 30 a minute per approving device. |
 | `GET /devices/self/hosts` | `appbridge.relay.pass` | — | `{ hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere }] }`: the account's relay-on PCs that published a route. Remote devices only. Unchanged by v2. |
 | `GET /devices/self/hosts?v=2[&wait=N&since=V]` | `appbridge.relay.pass` | — | `{ version, hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere, online, reachable, reason }] }`: **every** live PC on the account, with why it can't be reached. See **The PC list, v2** below. Remote devices only. |
 | `DELETE /hosts/self/pairings/{enrollmentId}` | `appbridge.host.relay` | — | `204`. Host devices only. |
@@ -172,6 +177,57 @@ on any entry rejects the whole list. So v2 is asked for explicitly, and v1 (no q
   version differs from `since`, re-read about every 2 seconds, or the wait runs out; then the current list is returned
   either way. If it already differs, the reply is immediate. Without `since`, `wait` is ignored. At most 20 phones of one
   account wait at once; past that the read is `429 rate_limited`.
+
+**Detecting the shape.** Brokers before 2026-12-14 ignore `?v=2` and answer v1. A client that asks for v2 tells the
+two apart from the reply: v2 always has `version`, v1 never does. The same holds for the other v2 replies below
+(`/hosts/self/remotes?v=2` entries carry `unlockHeld`, `/account/devices?v=2` devices carry `unlockHeld`).
+
+#### Installations (same-account access S4, 2026-12-14)
+
+A device can name the **installation** it belongs to (one install of the app on one phone or laptop): a code that
+carries an `installationId` passes it to the device it registers. Only the in-app sign-in (S8, not built yet) mints
+such codes; every device registered by a code from the dashboard has none, and for those nothing below changes.
+
+A PC's revocation then holds for the whole installation. A remote is **revoked there** at a PC when the PC withdrew a
+pairing with some remote of the same installation and no remote of that installation holds a live pairing there. A
+pairing withdrawn by the remote's own revocation (the dashboard's Remove, or Unregister) is not the PC's block. So an
+app that re-registers after the PC revoked it shows `revokedThere: true` and `canEnrol: false` in both versions of
+the PC list, and its enrol pass is `403 enrol_revoked`, exactly as the old device would. Once the PC pairs any remote of
+the installation again, the block lifts for all of it.
+
+#### Unlock held until approved (same-account access S5, ruling 2, 2026-12-14)
+
+A phone or laptop added by signing in to the app (a code carrying an installation, above) starts **held**: it is
+registered, but it should not unlock a PC until the person approves it, either from a phone or laptop already
+approved (`GET /devices/self/unlock-requests`, then `POST …/{deviceId}/approve`) or on the Devices page with a passkey
+(`POST /account/devices/{id}/approve-unlock`). Every other device, and every device registered before this, is
+approved at registration (`AppBridgeDevice.unlockApprovedAt`; the migration sets it to `createdAt` for existing ones),
+so QR and code pairings keep their default. PCs see the hold in `GET /hosts/self/remotes?v=2` (`unlockHeld`); the
+broker records each approval as `appbridge.unlock_approved` (`{ deviceId, by: "device", approverDeviceId }` or
+`{ deviceId, by: "dashboard" }`).
+
+#### Pin history (same-account access S6, ruling 1, 2026-12-14)
+
+Every identity pin a PC publishes is kept with when it was first seen (`AppBridgePinHistory`). The first is the
+baseline; a different one later appends a row and an `appbridge.pin_changed` audit `{ hostDeviceId, from, to }` (pins
+are public key hashes). The Devices page shows "Fingerprint changed on …" for that PC, from `fingerprintChangedAt` in
+`GET /account/devices?v=2`. Phones keep the fingerprint tap on first contact.
+
+#### New-device notices and push kinds (same-account access S7, 2026-12-14)
+
+Every new device (`POST /devices/exchange`) and every new worker key (a worker code redeemed at
+`POST /api/auth/exchange`) tells the account three ways: an email to the account address, a push, and an
+`account.new_device` audit `{ what: "pc"|"remote"|"worker", id, label, held }`. None of them carries an IP, a key, a
+code or a credential.
+
+Pushes (FCM, to remotes with a push token; nothing when `FCM_PUSH` is off) carry one data member, `kind`, and no ids:
+
+| `kind` | Sent to | When |
+|---|---|---|
+| `secrets` | the account's remotes | a secret request changed (unchanged) |
+| `hosts_changed` | the account's remotes | a PC's listed state changed: a PC registered, its relay switch changed, it published a route with a different pin, descriptor or switch, or it was revoked or unregistered. Re-read the PC list. |
+| `unlock_request` | the approved remotes, never the new one | a held phone or laptop was added. Read `GET /devices/self/unlock-requests`. |
+| `device_added` | the approved remotes, never the new one | any other new phone, laptop or worker key. Informational. |
 
 #### Device limit and takeover (Skylar, 2026-09-25)
 
@@ -393,3 +449,13 @@ Apply it before deploying the code that uses it.
 
 `20261031160000_appbridge_device_code_any_role` widens the `AppBridgeDeviceCode.role` check to admit `'any'`
 (§ Two roles, "One code"). No row is touched. Apply it before deploying the code that mints role-less codes.
+
+Same-account access, Phase 2 (2026-12-14), three additive migrations; apply them before deploying the code:
+
+- `20261214090000_agent_worker_scope`: `AgentToken.installationId` (nullable), `ExchangeCode.scope` (default `'full'`,
+  so every existing code stays what it was) and `ExchangeCode.installationId` (nullable).
+- `20261214091000_appbridge_installation_unlock`: `AppBridgeDevice.installationId` and `.unlockApprovedAt`,
+  `AppBridgeDeviceCode.installationId`, an index on the installation. Backfill: every existing device gets
+  `unlockApprovedAt = createdAt`, so nothing registered before is held.
+- `20261214092000_appbridge_pin_history`: the `AppBridgePinHistory` table. Backfill: one row per PC that has a pin,
+  first seen at its last route publish (or its registration), so a PC's next publish of the same pin is not a change.

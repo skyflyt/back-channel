@@ -23,8 +23,14 @@ const TTL_SECONDS = 300;
 export const pushEnabled = () => (process.env.FCM_PUSH ?? "off").trim().toLowerCase() === "on";
 
 type Outcome = { token: string; ok: boolean; gone: boolean };
+/**
+ * What a nudge says, and nothing more: "secrets" (a secret request changed), "hosts_changed" (a PC's listed state
+ * changed: re-read GET /devices/self/hosts), "unlock_request" (a new device waits for unlock approval: read
+ * GET /devices/self/unlock-requests), "device_added" (a new device or worker key on the account, S7).
+ */
+export type PushKind = "secrets" | "hosts_changed" | "unlock_request" | "device_added";
 /** The seam under the nudge: production is Firebase; route tests replace it. */
-export type Sender = (tokens: string[]) => Promise<Outcome[]>;
+export type Sender = (tokens: string[], kind?: PushKind) => Promise<Outcome[]>;
 
 let sender: Sender | null = null;
 async function firebaseSender(): Promise<Sender> {
@@ -34,9 +40,9 @@ async function firebaseSender(): Promise<Sender> {
   const { getMessaging } = await import("firebase-admin/messaging");
   const app = getApps()[0] ?? initializeApp({ credential: applicationDefault() });
   const messaging = getMessaging(app);
-  sender = async (tokens) => {
+  sender = async (tokens, kind = "secrets") => {
     const batch = await messaging.sendEach(tokens.map((token) => ({
-      token, data: { kind: "secrets" }, android: { priority: "high", ttl: TTL_SECONDS * 1000 },
+      token, data: { kind }, android: { priority: "high", ttl: TTL_SECONDS * 1000 },
     })));
     return batch.responses.map((r, i) => ({
       token: tokens[i], ok: r.success,
@@ -51,15 +57,24 @@ export function _setSender(s: Sender | null) { sender = s; }
 
 /** Nudge the account's phones. Never throws: a failed nudge is logged by class and the long-poll still works. */
 export async function nudgeAccount(accountId: string, send?: Sender): Promise<number> {
+  return nudgeRemotes(accountId, "secrets", {}, send);
+}
+
+/**
+ * Nudge the account's remotes with `kind`. `approvedOnly`: only remotes whose unlock is approved (S5), for nudges about
+ * a new device; `except`: never this device (the one the nudge is about). Never throws.
+ */
+export async function nudgeRemotes(accountId: string, kind: PushKind, opts: { approvedOnly?: boolean; except?: string } = {}, send?: Sender): Promise<number> {
   const via = send ?? sender ?? (pushEnabled() ? await firebaseSender().catch(() => null) : null);
   if (!via) return 0;
   try {
     const phones = await prisma.appBridgeDevice.findMany({
-      where: { accountId, role: "remote", revokedAt: null, enabled: true, pushToken: { not: null } },
+      where: { accountId, role: "remote", revokedAt: null, enabled: true, pushToken: { not: null },
+        ...(opts.approvedOnly ? { unlockApprovedAt: { not: null } } : {}), ...(opts.except ? { id: { not: opts.except } } : {}) },
       select: { id: true, pushToken: true }, take: MAX_PHONES_PER_NUDGE,
     });
     if (!phones.length) return 0;
-    const outcomes = await via(phones.map((p) => p.pushToken as string));
+    const outcomes = await via(phones.map((p) => p.pushToken as string), kind);
     const gone = outcomes.filter((o) => o.gone).map((o) => o.token);
     if (gone.length) await prisma.appBridgeDevice.updateMany({ where: { id: { in: phones.filter((p) => gone.includes(p.pushToken as string)).map((p) => p.id) } }, data: { pushToken: null, pushUpdatedAt: new Date() } });
     return outcomes.filter((o) => o.ok).length;

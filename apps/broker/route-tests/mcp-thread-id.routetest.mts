@@ -29,7 +29,7 @@ before(() => {
   mock.module("@/lib/auth", {
     namedExports: {
       getAuthContext: async (header: string | null) =>
-        header === "Bearer good" ? { account: ACCOUNT, agentTokenId: null } : null,
+        header === "Bearer good" ? { account: ACCOUNT, agentTokenId: null, scope: "connector" } : header === "Bearer worker" ? { account: ACCOUNT, agentTokenId: "agt-w", scope: "worker" } : null,
     },
   });
   mock.module("@/lib/db", { namedExports: { prisma: {} } });
@@ -156,11 +156,20 @@ test("unauthenticated: 401 carries WWW-Authenticate pointing at the OAuth protec
 });
 
 test("tools/list: bc_dashboard_link is offered to a full-scope key and left out for anything else", async () => {
-  // This file's auth mock returns no scope at all, which is not "full".
+  // This file's auth mock returns a connector key, which is not "full".
   const { POST } = await import("@/app/api/mcp/route");
   const list = async () => (await (await POST(new Request("https://back-channel.app/api/mcp", { method: "POST", headers: { authorization: "Bearer good", "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }) as never)).json()).result.tools.map((t: { name: string }) => t.name);
   const names = await list();
   assert.equal(names.includes("bc_dashboard_link"), false);
   assert.ok(names.includes("bc_check_inbox") && names.includes("bc_send_message"), "everything else is still there");
   assert.equal(names.length, 9);
+});
+
+test("S3: a PC's worker key never reaches the MCP endpoint: 403, before any method runs", async () => {
+  const { POST } = await import("@/app/api/mcp/route");
+  for (const method of ["tools/list", "initialize"]) {
+    const r = await POST(new Request("https://back-channel.app/api/mcp", { method: "POST", headers: { authorization: "Bearer worker", "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }) }) as never);
+    assert.equal(r.status, 403, method);
+    assert.match(JSON.stringify(await r.json()), /worker key/);
+  }
 });

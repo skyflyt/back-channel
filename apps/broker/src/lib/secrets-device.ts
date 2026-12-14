@@ -31,6 +31,7 @@ import { SecretsError, BROKER_FRESH_MS, createJob, denyRequest, passkeyFingerpri
 import { PasskeyRefusal, appAdminOptions, appAdminVerify, appApprovalOptions, appApprovalVerify } from "@/lib/passkeys";
 import { TooManyWaitersError, secretsVersion, waitForSecrets } from "@/lib/inbox-bus";
 import { installPushNudge } from "@/lib/push";
+import { WORKER_CAPABLE_SCOPES } from "@/lib/agent-scope";
 
 const MAX_BODY = 64 * 1024;
 /** A phone waits at most this long on one read: well inside Cloud Run's request timeout, and the app's own. */
@@ -71,7 +72,7 @@ function waitQuery(req: NextRequest): { waitMs: number; since: number } {
 /** Each PC's broker as the checklist shows it: never a value, never the passkeys' keys. */
 async function machinesFor(accountId: string, now: Date) {
   const agents = await prisma.agentToken.findMany({
-    where: { accountId, revokedAt: null, scope: "full", secretBrokerAt: { not: null } },
+    where: { accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES }, secretBrokerAt: { not: null } },
     select: { id: true, name: true, secretBroker: true, secretBrokerAt: true }, orderBy: { name: "asc" }, take: 50,
   });
   if (!agents.length) return [];
@@ -143,7 +144,7 @@ export async function deviceMachine(req: NextRequest, agentId: string, action: s
     const id = agentId.toLowerCase();
     const now = new Date();
     // The PC must be this account's before any ceremony is minted for it (createJob checks again when it runs).
-    if (!(await prisma.agentToken.findFirst({ where: { id, accountId: device.accountId, revokedAt: null, scope: "full" }, select: { id: true } }))) {
+    if (!(await prisma.agentToken.findFirst({ where: { id, accountId: device.accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES } }, select: { id: true } }))) {
       throw new SecretsError(404, "not_found", "That PC's worker isn't on your account.");
     }
     const input = await readJson(req);

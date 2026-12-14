@@ -14,7 +14,7 @@ import { prisma } from "@/lib/db";
 // Namespace imports (see remote-app.ts): route tests replace these modules with only some exports.
 import * as auth from "@/lib/auth";
 import * as limits from "@/lib/rate-limit";
-import { AGENT_SCOPE_CONNECTOR, hasFullScope } from "@/lib/agent-scope";
+import { AGENT_SCOPE_CONNECTOR, hasFullScope, hasWorkerScope } from "@/lib/agent-scope";
 import { connectorHasVaultGrant } from "@/lib/vault-grant";
 import { OPS, MAX_WORKER_WAIT_MS, VaultBridgeError, ask, collect, deliver, nextRequest } from "@/lib/vault-bridge";
 
@@ -38,11 +38,13 @@ async function gate(req: NextRequest, bucket: string, perMinute: number, side: "
   const ctx = await auth.getAuthContext(req.headers.get("authorization"));
   if (!ctx) return { refused: refuse(401, "unauthorized", "Send Authorization: Bearer <your agent key>.") };
   if (!ctx.agentTokenId) return { refused: refuse(401, "agent_key_required", "The vault bridge takes a per-agent key.") };
-  if (!hasFullScope(ctx)) {
+  // The worker side: the PC's worker (a full or worker key). The asking side: a full key, or a connector with its grant;
+  // never a worker key, which can't hold a vault grant.
+  if (side === "worker" ? !hasWorkerScope(ctx) : !hasFullScope(ctx)) {
     const granted = side === "ask" && ctx.scope === AGENT_SCOPE_CONNECTOR && (await connectorHasVaultGrant(ctx.account.id, ctx.agentTokenId));
     if (!granted) {
       return { refused: refuse(403, "not_available_to_connectors", side === "worker"
-        ? "The vault worker runs on one of your PCs with that PC's own full key, never a connector's."
+        ? "The vault worker runs on one of your PCs with that PC's own worker key, never a connector's."
         : "This connected app can't read your vault yet. Your person can turn that on for it on back-channel.app under Devices, Agents, with their passkey.") };
     }
   }

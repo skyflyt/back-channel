@@ -27,7 +27,15 @@ function table(name: string, defaults: () => Row = () => ({})) {
   return {
     findUnique: async ({ where }: any) => rows().find(r => matches(r, where)) ?? null,
     findFirst: async ({ where }: any) => rows().find(r => matches(r, where)) ?? null,
-    findMany: async ({ where, take }: any) => rows().filter(r => matches(r, where)).slice(0, take ?? Infinity),
+    findMany: async ({ where, take, orderBy }: any) => {
+      let hit = rows().filter(r => matches(r, where));
+      // One-key orderBy (a stable sort); the list orderings of the other queries keep insertion order, as before.
+      if (orderBy && !Array.isArray(orderBy)) {
+        const [[k, dir]] = Object.entries(orderBy) as [string, unknown][];
+        if (dir === "asc" || dir === "desc") hit = [...hit].sort((a, b) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0) * (dir === "desc" ? -1 : 1));
+      }
+      return hit.slice(0, take ?? Infinity);
+    },
     create: async ({ data }: any) => { const r = { ...defaults(), ...data }; rows().push(r); return r; },
     update: async ({ where, data }: any) => { const r = rows().find(x => matches(x, where)); if (!r) throw new Error("not found"); return Object.assign(r, data); },
     updateMany: async ({ where, data }: any) => { const hit = rows().filter(r => matches(r, where)); hit.forEach(r => Object.assign(r, data)); return { count: hit.length }; },
@@ -38,7 +46,7 @@ function table(name: string, defaults: () => Row = () => ({})) {
 const db: any = {
   account: table("account"),
   accountAudit: table("accountAudit", () => ({ createdAt: new Date() })),
-  appBridgeDevice: table("device", () => ({ label: null, enabled: true, relayEnabled: false, routeDescriptor: null, identitySpkiSha256: null, accountPairing: false, routeUpdatedAt: null, createdAt: new Date(), revokedAt: null })),
+  appBridgeDevice: table("device", () => ({ label: null, enabled: true, relayEnabled: false, routeDescriptor: null, identitySpkiSha256: null, accountPairing: false, routeUpdatedAt: null, createdAt: new Date(), revokedAt: null, pushToken: null, installationId: null })),
   appBridgeCredential: table("credential", () => ({ createdAt: new Date(), revokedAt: null })),
   appBridgeDeviceCode: table("code", () => ({ createdAt: new Date(), usedAt: null })),
   appBridgePairing: table("pairing", () => ({ attestedAt: new Date(), withdrawnAt: null })),
@@ -52,7 +60,12 @@ const db: any = {
   // lease, and revoking a PC ends the sessions bound to it. remote-app.routetest.mts covers the sessions.
   remoteAppSession: table("remoteAppSession", () => ({ kind: "agent", executorAgentId: null, listTaskId: null, createdAt: new Date(), endedAt: null, endReason: null })),
   agentToken: table("agentToken", () => ({ revokedAt: null, scope: "full" })),
+  // S6: a PC's pin history; S5: the dashboard's approve-unlock spends a passkey step-up grant.
+  appBridgePinHistory: table("pinHistory", () => ({ id: crypto.randomUUID(), firstSeenAt: new Date() })),
+  accountPasskey: table("passkey"),
+  passkeyChallenge: table("challenge"),
 };
+db.accountPasskey.count = async ({ where }: any) => (await db.accountPasskey.findMany({ where })).length;
 const credentialFind = db.appBridgeCredential.findUnique;
 db.appBridgeCredential.findUnique = async (args: any) => {
   const c = await credentialFind(args);
@@ -1989,4 +2002,203 @@ test("S2: the presence cap is max(4, relay-on PCs + 2), answered at pass issue w
   const leaseOf = tables.lease.find(l => l.purpose === "presence" && l.hostDeviceId === hosts[0].deviceId)!;
   noContent(await release(leaseOf.id));
   assert.equal((await takePresence(tenth)).status, 200);
+});
+
+// ── Same-account access, Phase 2: S4 installations, S5 unlock held until approved, S6 pin history, S7 notices ──
+const p2Routes = {
+  unlockRequests: () => import("@/app/api/appbridge/v1/devices/self/unlock-requests/route"),
+  approveFromDevice: () => import("@/app/api/appbridge/v1/devices/self/unlock-requests/[deviceId]/approve/route"),
+  approveFromDashboard: () => import("@/app/api/appbridge/v1/account/devices/[id]/approve-unlock/route"),
+};
+const errorOf = async (res: Response) => (await res.json()).error;
+/** Register through a code that carries an installation (only the S8 install grant mints these). */
+async function registerInstalled(role: "host" | "remote", installationId: string, label?: string) {
+  const key = newKey(); const code = await mint(role, "a", label);
+  tables.code.find((c: any) => c.codeHash === createHash("sha256").update(code).digest("hex")).installationId = installationId;
+  const r = await (await routes.exchange()).POST(req("POST", { code, role, connectorSpki: key.spki, proof: key.sign(`appbridge-device-exchange-v1:${code}`) }));
+  assert.equal(r.status, 200);
+  return { ...(await r.json()), key } as { deviceId: string; credential: string; key: ReturnType<typeof newKey> };
+}
+/** Capture the push nudges: kind and the tokens they went to. */
+async function capturePushes() {
+  const sent: { kind: string | undefined; tokens: string[] }[] = [];
+  (await import("@/lib/push"))._setSender(async (tokens, kind) => { sent.push({ kind, tokens: [...tokens] }); return tokens.map(token => ({ token, ok: true, gone: false })); });
+  return sent;
+}
+const withPush = (deviceId: string, token: string) => { tables.device.find((d: any) => d.id === deviceId).pushToken = token; };
+const INSTALL = "InstallationAAAAAAAAAA";
+
+test("S5: a device is approved at registration unless its code carries an installation and it is a remote; held ones wait", async () => {
+  const plain = await register("remote");
+  assert.ok(tables.device.find((d: any) => d.id === plain.deviceId).unlockApprovedAt instanceof Date, "QR and code pairings keep their default");
+  const pc = await registerInstalled("host", INSTALL);
+  assert.ok(tables.device.find((d: any) => d.id === pc.deviceId).unlockApprovedAt instanceof Date, "a PC is never held");
+  const held = await registerInstalled("remote", INSTALL, "New phone");
+  const row = tables.device.find((d: any) => d.id === held.deviceId);
+  assert.equal(row.unlockApprovedAt, null); assert.equal(row.installationId, INSTALL);
+  assert.equal(tables.device.find((d: any) => d.id === pc.deviceId).installationId, INSTALL);
+});
+
+test("S5: unlock requests: a held caller is 403 unlock_held, a PC 403 scope; an approved one lists exactly { deviceId, label, registeredAt } and approves", async () => {
+  const sent = await capturePushes();
+  const approved = await register("remote"); withPush(approved.deviceId, "approved-token-aaaaaaaaaa");
+  const pc = await register("host");
+  const held = await registerInstalled("remote", INSTALL, "New phone");
+  assert.deepEqual(sent.filter(s => s.kind === "unlock_request"), [{ kind: "unlock_request", tokens: ["approved-token-aaaaaaaaaa"] }], "approved remotes hear of the held device");
+  const list = (cred: string) => p2Routes.unlockRequests().then(m => m.GET(req("GET", undefined, bearer(cred))));
+  const approve = (cred: string, deviceId: string) => p2Routes.approveFromDevice().then(m => m.POST(req("POST", undefined, bearer(cred)), params({ deviceId })));
+  let r = await list(held.credential); assert.equal(r.status, 403); assert.equal(await errorOf(r), "unlock_held");
+  r = await approve(held.credential, held.deviceId); assert.equal(r.status, 403); assert.equal(await errorOf(r), "unlock_held", "a held device never approves itself");
+  r = await list(pc.credential); assert.equal(r.status, 403);
+  r = await list(approved.credential); assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.deepEqual(Object.keys(body), ["requests"]);
+  assert.deepEqual(body.requests, [{ deviceId: held.deviceId, label: "New phone", registeredAt: tables.device.find((d: any) => d.id === held.deviceId).createdAt.toISOString() }]);
+  assert.equal((await approve(approved.credential, "AAAAAAAAAAAAAAAAAAAAAA")).status, 404);
+  assert.equal((await approve(approved.credential, pc.deviceId)).status, 404, "a PC is not a held remote");
+  tables.device.push({ id: "OtherAccountRemoteAAAAA", accountId: "acct-b", role: "remote", unlockApprovedAt: null, revokedAt: null, enabled: true });
+  assert.equal((await approve(approved.credential, "OtherAccountRemoteAAAAA")).status, 404, "another account's device");
+  r = await approve(approved.credential, held.deviceId); assert.equal(r.status, 204);
+  assert.ok(tables.device.find((d: any) => d.id === held.deviceId).unlockApprovedAt instanceof Date);
+  assert.equal((await approve(approved.credential, held.deviceId)).status, 204, "approving an approved device changes nothing");
+  assert.deepEqual(tables.accountAudit.filter(a => a.eventType === "appbridge.unlock_approved").map(a => a.detail),
+    [{ deviceId: held.deviceId, by: "device", approverDeviceId: approved.deviceId }]);
+  assert.deepEqual((await (await list(held.credential)).json()).requests, [], "once approved it may list (and approve) too");
+});
+
+test("S5: the dashboard approves a held device only with CSRF and a passkey step-up for that device; with the step-up off it is refused", async () => {
+  const held = await registerInstalled("remote", INSTALL, "New phone");
+  const other = await registerInstalled("remote", INSTALL, "Other phone");
+  const post = (headers: Record<string, string>, id = held.deviceId) => p2Routes.approveFromDashboard().then(m => m.POST(req("POST", undefined, headers), params({ id })));
+  const grantFor = (targetId: string) => {
+    const raw = "bcsu_" + randomBytes(32).toString("base64url");
+    tables.challenge.push({ grantHash: createHash("sha256").update(raw).digest("hex"), accountId: "acct-a", kind: "step_up", action: "approve_unlock", targetId, usedAt: null, expiresAt: new Date(Date.now() + 60_000) });
+    return raw;
+  };
+  assert.equal((await post(cookie("a", false))).status, 403, "csrf");
+  assert.equal((await post(cookie("b"))).status, 404, "another account's device");
+  let r = await post(cookie("a")); assert.equal(r.status, 403); assert.equal(await errorOf(r), "passkey_required");
+  tables.passkey.push({ id: "pk-1", accountId: "acct-a" });
+  r = await post(cookie("a")); assert.equal(r.status, 403); assert.equal(await errorOf(r), "step_up_required");
+  r = await post({ ...cookie("a"), "x-bc-step-up": grantFor(other.deviceId) }); assert.equal(r.status, 403, "a grant for another device");
+  assert.equal(tables.device.find((d: any) => d.id === held.deviceId).unlockApprovedAt, null);
+  const good = grantFor(held.deviceId);
+  r = await post({ ...cookie("a"), "x-bc-step-up": good }); assert.equal(r.status, 204);
+  assert.ok(tables.device.find((d: any) => d.id === held.deviceId).unlockApprovedAt instanceof Date);
+  assert.ok(tables.challenge.find((c: any) => c.targetId === held.deviceId).usedAt instanceof Date, "the grant is spent");
+  assert.equal((await post({ ...cookie("a"), "x-bc-step-up": grantFor(other.deviceId) }, other.deviceId)).status, 204);
+  assert.deepEqual(tables.accountAudit.filter(a => a.eventType === "appbridge.unlock_approved").map(a => a.detail.by), ["dashboard", "dashboard"]);
+  process.env.APPROVAL_STEP_UP = "off";
+  try {
+    const third = await registerInstalled("remote", INSTALL);
+    r = await post(cookie("a"), third.deviceId); assert.equal(r.status, 403); assert.equal(await errorOf(r), "step_up_off");
+    assert.equal(tables.device.find((d: any) => d.id === third.deviceId).unlockApprovedAt, null);
+  } finally { delete process.env.APPROVAL_STEP_UP; }
+});
+
+test("S4/S5: GET /hosts/self/remotes?v=2 adds exactly installationId and unlockHeld; v1 is unchanged; any other v is 400", async () => {
+  const pc = await register("host");
+  const plain = await register("remote", "a", "Laptop");
+  const held = await registerInstalled("remote", INSTALL, "New phone");
+  const get = (q: string) => routeRoutes.remotes().then(m => m.GET(new NextRequest(`https://back-channel.app/api/appbridge/v1/hosts/self/remotes${q}`, { headers: bearer(pc.credential) })));
+  const v1 = await (await get("")).json();
+  for (const r of v1.remotes) assert.deepEqual(Object.keys(r), ["deviceId", "label", "connectorSpki", "connectorSpkiSha256", "registeredAt"]);
+  const v2 = await (await get("?v=2")).json();
+  assert.deepEqual(Object.keys(v2), ["remotes"]);
+  for (const r of v2.remotes) assert.deepEqual(Object.keys(r), ["deviceId", "label", "connectorSpki", "connectorSpkiSha256", "registeredAt", "installationId", "unlockHeld"]);
+  assert.deepEqual(v2.remotes.map((r: any) => [r.deviceId, r.installationId, r.unlockHeld]), [[plain.deviceId, null, false], [held.deviceId, INSTALL, true]]);
+  for (const q of ["?v=1", "?v=3", "?v="]) assert.equal((await get(q)).status, 400, q);
+});
+
+test("S4: a PC's revocation holds for the whole installation: a re-registered sibling is revokedThere and refused enrol_revoked; a removed device or another install is not", async () => {
+  const host = await register("host"); await entitle(); await setRelay(host, true);
+  const id = identityKey();
+  assert.equal((await publish(host, { identitySpkiSha256: id.pinHex, descriptor: id.descriptor(host.deviceId), accountPairing: true })).status, 200);
+  const first = await registerInstalled("remote", INSTALL);
+  assert.equal((await attest(host, first.deviceId, "enr-first")).status, 204);
+  // The PC revokes the phone there; the app then re-registers (a new device id, the same installation).
+  assert.equal((await (await routes.pairing()).DELETE(req("DELETE", undefined, bearer(host.credential)), params({ enrollmentId: "enr-first" }))).status, 204);
+  const again = await registerInstalled("remote", INSTALL);
+  const hostsOf = async (cred: string, q = "") => (await (await routeRoutes.hosts()).GET(new NextRequest(`https://back-channel.app/api/appbridge/v1/devices/self/hosts${q}`, { headers: bearer(cred) }))).json();
+  const v1 = (await hostsOf(again.credential)).hosts.find((h: any) => h.hostDeviceId === host.deviceId);
+  assert.deepEqual([v1.paired, v1.canEnrol, v1.revokedThere], [false, false, true]);
+  const v2 = (await hostsOf(again.credential, "?v=2")).hosts.find((h: any) => h.hostDeviceId === host.deviceId);
+  assert.deepEqual([v2.paired, v2.canEnrol, v2.revokedThere], [false, false, true]);
+  let r = await enrolPass(again, host.deviceId); assert.equal(r.status, 403); assert.equal(await errorOf(r), "enrol_revoked");
+  // A different installation, and a phone with none, are untouched.
+  const elsewhere = await registerInstalled("remote", "InstallationBBBBBBBBBB");
+  const none = await register("remote");
+  for (const d of [elsewhere, none]) {
+    const h = (await hostsOf(d.credential)).hosts.find((x: any) => x.hostDeviceId === host.deviceId);
+    assert.deepEqual([h.canEnrol, h.revokedThere], [true, false]);
+  }
+  // Once the PC pairs any remote of the installation again, the block lifts for all of it.
+  assert.equal((await attest(host, again.deviceId, "enr-again")).status, 204);
+  const third = await registerInstalled("remote", INSTALL);
+  const h3 = (await hostsOf(third.credential)).hosts.find((x: any) => x.hostDeviceId === host.deviceId);
+  assert.deepEqual([h3.canEnrol, h3.revokedThere], [true, false]);
+  // The owner removing a device from the dashboard is not the PC's block: its pairing was withdrawn by the revocation.
+  const c = "InstallationCCCCCCCCCC";
+  const gone = await registerInstalled("remote", c);
+  assert.equal((await attest(host, gone.deviceId, "enr-gone")).status, 204);
+  assert.equal((await (await routes.device()).DELETE(req("DELETE", undefined, cookie("a")), params({ id: gone.deviceId }))).status, 204);
+  const back = await registerInstalled("remote", c);
+  const hb = (await hostsOf(back.credential)).hosts.find((x: any) => x.hostDeviceId === host.deviceId);
+  assert.deepEqual([hb.canEnrol, hb.revokedThere], [true, false]);
+  r = await enrolPass(back, host.deviceId); assert.equal(r.status, 200);
+});
+
+test("S6: a PC's pin history: the first pin is the baseline, a different one appends a row and an appbridge.pin_changed audit; the dashboard's ?v=2 shows when", async () => {
+  const host = await register("host");
+  const a = identityKey(), b = identityKey();
+  const pub = (k: ReturnType<typeof identityKey>) => publish(host, { identitySpkiSha256: k.pinHex, descriptor: k.descriptor(host.deviceId), accountPairing: true });
+  const devices = async (q = "") => (await (await routes.devices()).GET(new NextRequest(`https://back-channel.app/api/appbridge/v1/account/devices${q}`, { headers: cookie("a") }))).json();
+  assert.equal((await pub(a)).status, 200);
+  assert.equal((await pub(a)).status, 200);
+  assert.deepEqual(tables.pinHistory.map((p: any) => p.identitySpkiSha256), [a.pinHex], "a republished pin is not a change");
+  assert.equal(tables.accountAudit.filter(x => x.eventType === "appbridge.pin_changed").length, 0);
+  let pc = (await devices("?v=2")).devices.find((d: any) => d.id === host.deviceId);
+  assert.equal(pc.fingerprintChangedAt, null);
+  await new Promise(res => setTimeout(res, 5));
+  assert.equal((await pub(b)).status, 200);
+  assert.deepEqual(tables.pinHistory.map((p: any) => p.identitySpkiSha256), [a.pinHex, b.pinHex]);
+  assert.deepEqual(tables.accountAudit.filter(x => x.eventType === "appbridge.pin_changed").map(x => x.detail), [{ hostDeviceId: host.deviceId, from: a.pinHex, to: b.pinHex }]);
+  pc = (await devices("?v=2")).devices.find((d: any) => d.id === host.deviceId);
+  assert.equal(pc.fingerprintChangedAt, tables.pinHistory[1].firstSeenAt.toISOString());
+  // v1 is exactly as it was; v2 adds exactly unlockHeld and fingerprintChangedAt on every device.
+  const remote = await registerInstalled("remote", INSTALL);
+  const v1 = await devices();
+  for (const d of v1.devices) assert.ok(!("unlockHeld" in d) && !("fingerprintChangedAt" in d));
+  const v2 = await devices("?v=2");
+  assert.deepEqual(Object.keys(v2), ["rollout", "entitled", "devices"]);
+  for (const [d1, d2] of v1.devices.map((d: any, i: number) => [d, v2.devices[i]])) assert.deepEqual(Object.keys(d2), [...Object.keys(d1), "unlockHeld", "fingerprintChangedAt"]);
+  assert.equal(v2.devices.find((d: any) => d.id === remote.deviceId).unlockHeld, true);
+  assert.equal((await (await routes.devices()).GET(new NextRequest("https://back-channel.app/api/appbridge/v1/account/devices?v=3", { headers: cookie("a") }))).status, 400);
+});
+
+test("S7: every new device writes account.new_device (no IP, no key) and nudges; PC changes nudge hosts_changed; nothing changed, no nudge", async () => {
+  const sent = await capturePushes();
+  const phone = await register("remote", "a", "Phone"); withPush(phone.deviceId, "phone-token-aaaaaaaaaaaa");
+  const host = await register("host", "a", "Desk PC");
+  const audit = tables.accountAudit.filter(a => a.eventType === "account.new_device");
+  assert.deepEqual(audit.map(a => a.detail), [{ what: "remote", id: phone.deviceId, label: "Phone", held: false }, { what: "pc", id: host.deviceId, label: "Desk PC", held: false }]);
+  const recorded = JSON.stringify(audit);
+  assert.ok(!recorded.includes("203.0.113") && !recorded.includes(host.credential) && !recorded.includes(phone.key.spki), "no IP, no credential, no key");
+  assert.deepEqual(sent, [{ kind: "hosts_changed", tokens: ["phone-token-aaaaaaaaaaaa"] }], "a new phone nudges approved others (none yet); a new PC nudges the phones");
+  sent.length = 0;
+  await setRelay(host, true); await setRelay(host, true);
+  assert.deepEqual(sent.map(s => s.kind), ["hosts_changed"], "the switch nudges once: setting it to what it was changes nothing");
+  sent.length = 0;
+  const k = identityKey(), d = k.descriptor(host.deviceId);
+  await publish(host, { identitySpkiSha256: k.pinHex, descriptor: d, accountPairing: true });
+  await publish(host, { identitySpkiSha256: k.pinHex, descriptor: d, accountPairing: true });
+  await publish(host, { identitySpkiSha256: k.pinHex, descriptor: d, accountPairing: false });
+  assert.deepEqual(sent.map(s => s.kind), ["hosts_changed", "hosts_changed"], "a publish nudges only when the pin, route or switch changed");
+  sent.length = 0;
+  const laptop = await register("remote", "a", "Laptop");
+  assert.deepEqual(sent, [{ kind: "device_added", tokens: ["phone-token-aaaaaaaaaaaa"] }], "a new remote tells the approved remotes, never itself");
+  void laptop; sent.length = 0;
+  assert.equal((await (await routes.device()).DELETE(req("DELETE", undefined, cookie("a")), params({ id: host.deviceId }))).status, 204);
+  assert.deepEqual(sent.map(s => s.kind), ["hosts_changed"], "a PC removed nudges the phones");
+  (await import("@/lib/push"))._setSender(null);
 });

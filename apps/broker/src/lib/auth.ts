@@ -24,7 +24,7 @@
 import { randomBytes, randomInt, createHash, timingSafeEqual } from "node:crypto";
 import { prisma } from "@/lib/db";
 import type { Account } from "@prisma/client";
-import { AGENT_SCOPE_FULL, AGENT_SCOPE_CONNECTOR } from "@/lib/agent-scope";
+import { AGENT_SCOPE_FULL, AGENT_SCOPE_CONNECTOR, hasConnectorRouteScope } from "@/lib/agent-scope";
 
 const KEY_PREFIX = "bc_";
 // Keys minted by the OAuth flow carry their own prefix. Two reasons, both about
@@ -191,9 +191,11 @@ export async function getAccountFromAuth(authHeader: string | null): Promise<Acc
  * threads, reading and sending on a thread, creating and claiming invites,
  * requesting and ending a session. Adding a route to that set is a decision
  * about what a hosted third-party app may do with the account; make it one.
+ * Fail-closed on scope: a full key or a connector key. A PC's worker key (and any scope added later) gets null.
  */
 export async function getAccountFromAnyAgent(authHeader: string | null): Promise<Account | null> {
-  return (await getAuthContext(authHeader))?.account ?? null;
+  const ctx = await getAuthContext(authHeader);
+  return ctx && hasConnectorRouteScope(ctx) ? ctx.account : null;
 }
 
 // ── Account Dashboard: view-tokens + browser session cookies ────────────────

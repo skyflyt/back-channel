@@ -589,3 +589,12 @@ test("the checklist: each PC's broker and whether it trusts a passkey of this ac
   assert.equal((await appMachine(raw, AGENT.pc, "test", { ref: "home/fixture/tier1" })).body.error, "not_installed");
   assert.equal((await appMachine(raw, AGENT.pc, "nope")).status, 404);
 });
+
+test("S3: a PC's worker key syncs its secret broker, and the person sees that PC's broker", async () => {
+  tables.agentToken.find(a => a.id === AGENT.pc)!.scope = "worker";
+  const r = await sync({ v: 1, broker: brokerStatus(), pending: [] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(tables.agentToken.find(a => a.id === AGENT.pc)!.secretBroker.names, 36, "recorded on the worker's own row");
+  tables.agentToken.find(a => a.id === AGENT.pc)!.scope = "something-new";
+  assert.equal((await sync({ v: 1, broker: brokerStatus() })).status, 403, "any other scope is refused");
+});

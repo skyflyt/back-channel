@@ -68,22 +68,30 @@ foreach ($taskEntry in $taskManifest.files) {
     Copy-Item -LiteralPath (Join-Path $taskSource $taskEntry.path) -Destination $taskDestination
 }
 $taskCli = Join-Path $taskInstall 'bin/cli.mjs'
-if (!(Test-Path -LiteralPath (Join-Path $taskState 'config.json'))) {
-    Write-Host 'Create a connect code for this agent in the Back Channel dashboard. Enter it here, not in an agent chat.'
-    $taskCode = Read-Host 'Connect code (BCX-...)' -AsSecureString
-    $taskPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($taskCode)
+# Exchange a worker code for a key; the key is only ever in this process's environment for the one CLI call.
+function Invoke-WorkerCodeExchange([Security.SecureString]$Code) {
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Code)
     try {
-        $taskPlainCode = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($taskPointer)
-        $taskExchange = Invoke-RestMethod -Uri ([uri]::new($Broker, '/api/auth/exchange')) -Method Post -ContentType 'application/json' -Body (@{code=$taskPlainCode} | ConvertTo-Json -Compress)
-        if (!$taskExchange.api_key) { throw 'The broker did not return an agent credential.' }
-        $env:BC_AGENT_TOKEN = $taskExchange.api_key
+        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+        $exchange = Invoke-RestMethod -Uri ([uri]::new($Broker, '/api/auth/exchange')) -Method Post -ContentType 'application/json' -Body (@{code=$plain} | ConvertTo-Json -Compress)
+        if (!$exchange.api_key) { throw 'The broker did not return an agent credential.' }
+        return $exchange.api_key
+    } finally {
+        $plain = $null
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+    }
+}
+$taskInitializedNow = $false
+if (!(Test-Path -LiteralPath (Join-Path $taskState 'config.json'))) {
+    $taskInitializedNow = $true
+    Write-Host 'Create a code with "Connect a worker on a PC" on the Back Channel dashboard (Devices, Agents). Enter it here, not in an agent chat.'
+    $taskCode = Read-Host 'Worker code (BCX-...)' -AsSecureString
+    try {
+        $env:BC_AGENT_TOKEN = Invoke-WorkerCodeExchange $taskCode
         & $taskNode $taskCli --state $taskState init --broker $Broker.AbsoluteUri.TrimEnd('/') --name $Name
         if ($LASTEXITCODE -ne 0) { throw 'Worker initialization failed.' }
     } finally {
         $env:BC_AGENT_TOKEN = $null
-        $taskPlainCode = $null
-        $taskExchange = $null
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($taskPointer)
     }
 }
 $taskTask = Get-ScheduledTask -TaskName 'BackChannel-Worker' -ErrorAction SilentlyContinue
@@ -101,6 +109,22 @@ if (Test-Path -LiteralPath (Join-Path $taskState 'config.json')) {
     }
     $taskWasRunning = [bool]$taskStopResult.wasRunning
     if ($taskWasRunning) { Write-Host 'Stopped the running worker to update it.' }
+}
+# Re-running the installer on a worker set up before worker keys (same-account access S3): its key is a full key, which
+# could sign in to the dashboard as you. A "Connect a worker" code swaps in a worker key, and the old key revokes itself.
+if (!$taskInitializedNow) {
+    Write-Host 'To re-issue this worker''s key, create a code with "Re-issue" (or "Connect a worker on a PC") on the Back Channel dashboard and enter it here. Press Enter to keep the current key.'
+    $taskRekeyCode = Read-Host 'Worker code (BCX-..., or Enter to keep)' -AsSecureString
+    if ($taskRekeyCode.Length -gt 0) {
+        try {
+            $env:BC_AGENT_TOKEN = Invoke-WorkerCodeExchange $taskRekeyCode
+            & $taskNode $taskCli --state $taskState rekey
+            if ($LASTEXITCODE -ne 0) { throw 'Re-issuing the key failed. The worker keeps its current key and has not been started.' }
+            Write-Host 'Re-issued: this worker now has a worker key and its old key is revoked. Its agent id is new, so a PC that pinned the old id must trust it again (trust --file).'
+        } finally {
+            $env:BC_AGENT_TOKEN = $null
+        }
+    }
 }
 & $taskNode $taskCli --state $taskState enroll
 if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed. The worker has not been started.' }

@@ -25,7 +25,7 @@ import { prisma } from "@/lib/db";
 import * as auth from "@/lib/auth";
 import * as limits from "@/lib/rate-limit";
 import * as SU from "@/lib/step-up";
-import { hasFullScope } from "@/lib/agent-scope";
+import { WORKER_CAPABLE_SCOPES, hasWorkerScope } from "@/lib/agent-scope";
 import { fireSecretsChanged } from "@/lib/inbox-bus";
 
 export const MAX_SYNC_BYTES = 256 * 1024;
@@ -212,7 +212,7 @@ export async function syncForWorker(agent: { id: string; accountId: string }, bo
   const jobsIn = parseJobs(body.jobs);
 
   const written = await prisma.agentToken.updateMany({
-    where: { id: agent.id, accountId: agent.accountId, revokedAt: null, scope: "full" },
+    where: { id: agent.id, accountId: agent.accountId, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES } },
     data: { secretBroker: broker as unknown as Prisma.InputJsonValue, secretBrokerAt: now },
   });
   if (written.count !== 1) fail(401, "agent_revoked", "This agent's key has been revoked.");
@@ -281,7 +281,7 @@ export async function syncForWorker(agent: { id: string; accountId: string }, bo
 
 export async function viewForPerson(account: Account, now: Date) {
   const agents = await prisma.agentToken.findMany({
-    where: { accountId: account.id, revokedAt: null, scope: "full", secretBrokerAt: { not: null } },
+    where: { accountId: account.id, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES }, secretBrokerAt: { not: null } },
     select: { id: true, name: true, secretBroker: true, secretBrokerAt: true }, orderBy: { name: "asc" }, take: 50,
   });
   const passkeys = await prisma.accountPasskey.findMany({ where: { accountId: account.id }, select: { id: true, label: true, credentialId: true, publicKey: true } });
@@ -379,7 +379,7 @@ export async function approvalChallenge(accountId: string, requestId: string, op
 export async function createJob(account: Pick<Account, "id">, agentId: string, kind: string, input: Record<string, unknown>, grant: string | null, now: Date) {
   if (!UUID.test(agentId)) fail(404, "not_found", "That PC's worker isn't on your account.");
   if (!(JOB_KINDS as readonly string[]).includes(kind)) fail(404, "not_found", "No such action.");
-  const agent = await prisma.agentToken.findFirst({ where: { id: agentId, accountId: account.id, revokedAt: null, scope: "full" }, select: { id: true, secretBroker: true } });
+  const agent = await prisma.agentToken.findFirst({ where: { id: agentId, accountId: account.id, revokedAt: null, scope: { in: WORKER_CAPABLE_SCOPES } }, select: { id: true, secretBroker: true } });
   if (!agent) return fail(404, "not_found", "That PC's worker isn't on your account.");
   const broker = agent.secretBroker as unknown as BrokerStatus | null;
   let payload: Record<string, unknown> = {};
@@ -437,7 +437,7 @@ export async function workerSyncRoute(req: NextRequest): Promise<NextResponse> {
     const ctx = await auth.getAuthContext(req.headers.get("authorization"));
     if (!ctx) return respond({ error: "unauthorized", message: "The Back Channel worker syncs with its own agent key." }, 401);
     if (!ctx.agentTokenId) return respond({ error: "agent_key_required", message: "Secrets sync with a per-agent key." }, 401);
-    if (!hasFullScope(ctx)) return respond({ error: "not_available_to_connectors", message: "Only the worker on a PC syncs secrets, with a full agent key." }, 403);
+    if (!hasWorkerScope(ctx)) return respond({ error: "not_available_to_connectors", message: "Only the worker on a PC syncs secrets, with its worker key." }, 403);
     const r = limits.rateLimit("secrets-sync", ctx.agentTokenId, 120, 60_000);
     if (!r.ok) {
       const res = respond({ error: "rate_limited", message: "Too many syncs. Wait a moment." }, 429);

@@ -45,6 +45,8 @@ import { NextRequest, NextResponse } from "next/server";
 import type { AppBridgeDevice, Prisma, RemoteAppSession } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { PUSH_TOKEN, pushEnabled } from "@/lib/push";
+import { noticeHostsChanged, noticeNewDevice } from "@/lib/device-notice";
+import { STEP_UP_HEADER, requireStepUp, stepUpEnforced } from "@/lib/step-up";
 import { rateLimit, rateLimitPeek } from "@/lib/rate-limit";
 import { getAccountFromCookie, SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER, csrfValid } from "@/lib/auth";
 import { checkOwnerAdmin, ownerGateInput } from "@/lib/admin";
@@ -416,6 +418,8 @@ async function gate(tx: Prisma.TransactionClient, b: Binding, purpose: Purpose):
     // A phone the PC already trusts never re-enrols: the PC would issue its default grant over whatever the owner set there.
     if (between.some(p => !p.withdrawnAt)) return { refused: "already_paired" };
     if (between.length) return { refused: "enrol_revoked" };
+    // A PC's block holds for the whole installation (S4): a re-registered revoked installation stays revoked there.
+    if ((await installationBlocks(tx, remote)).has(host.id)) return { refused: "enrol_revoked" };
     return { host, hostKey: host.connectorSpkiSha256, remote, session: null };
   }
   if (b.enrollmentId === null) return { refused: "not_paired" };
@@ -498,12 +502,21 @@ async function exchange(req: NextRequest): Promise<NextResponse> {
     if (await tx.appBridgeDevice.findFirst({ where: { connectorSpkiSha256: key.sha256, revokedAt: null } })) return { error: 409, code: "key_in_use" };
     const claimed = await tx.appBridgeDeviceCode.updateMany({ where: { codeHash, usedAt: null, expiresAt: { gt: now } }, data: { usedAt: now } });
     if (claimed.count !== 1) return { error: 410, code: "code_invalid" };
-    const device = await tx.appBridgeDevice.create({ data: { id: newId(), accountId: row.accountId, role, label: row.label, connectorSpki: key.spki, connectorSpkiSha256: key.sha256 } });
+    // S4: a code that carries an installation passes it on. S5: a remote registered by such a code (only the install
+    // grant mints one) starts held: no unlock until a device already approved, or the dashboard with a passkey, approves
+    // it. Every other device is approved at registration (ruling 2: QR and code pairings keep their default).
+    const installationId = row.installationId ?? null;
+    const held = role === "remote" && installationId !== null;
+    const device = await tx.appBridgeDevice.create({ data: { id: newId(), accountId: row.accountId, role, label: row.label, connectorSpki: key.spki, connectorSpkiSha256: key.sha256,
+      installationId, unlockApprovedAt: held ? null : now } });
     await tx.appBridgeCredential.create({ data: { keyHash: sha256Hex(credential), deviceId: device.id, accountId: row.accountId, scopes: [...SCOPES[role]], expiresAt } });
     return { device };
   });
   if ("error" in result) fail(result.error, result.code);
   await prisma.accountAudit.create({ data: { accountId: result.device.accountId, eventType: "appbridge.device_registered", detail: { deviceId: result.device.id, role } } }).catch(() => {});
+  // S7: the account hears of every new device (email, push, audit), without the IP or the credential.
+  await noticeNewDevice(result.device.accountId, { what: role === "host" ? "pc" : "remote", id: result.device.id, label: result.device.label,
+    held: role === "remote" && result.device.unlockApprovedAt === null, at: result.device.createdAt ?? new Date() });
   return json({ deviceId: result.device.id, credential, expiresAt: expiresAt.toISOString(), scopes: [...SCOPES[role]] });
 }
 
@@ -559,6 +572,7 @@ export const deleteSelf = (req: NextRequest) => handle(async () => {
     await revokeInTx(tx, device.id, new Date());
   });
   await prisma.accountAudit.create({ data: { accountId: device.accountId, eventType: "appbridge.device_unregistered", detail: { deviceId: device.id, role: device.role } } }).catch(() => {});
+  if (device.role === "host") await noticeHostsChanged(device.accountId);
   return new NextResponse(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 });
 
@@ -605,7 +619,9 @@ export const setRelay = (req: NextRequest) => handle(async () => {
   const body = await readBody(req);
   exact(body, ["enabled"]);
   if (typeof body.enabled !== "boolean" || device.role !== "host") fail(400, "invalid_request");
+  const was = device.relayEnabled;
   await prisma.appBridgeDevice.update({ where: { id: device.id }, data: { relayEnabled: body.enabled } });
+  if (was !== body.enabled) await noticeHostsChanged(device.accountId);
   return json({ enabled: body.enabled });
 });
 
@@ -728,9 +744,23 @@ export const publishRoute = (req: NextRequest) => handle(async () => {
   if (typeof body.identitySpkiSha256 !== "string" || !HEX64_UPPER.test(body.identitySpkiSha256) || typeof body.accountPairing !== "boolean") fail(400, "invalid_request");
   verifyRouteDescriptor(body.descriptor, body.identitySpkiSha256, device.id);
   const lanEndpoint = lanOrigin(body.lanEndpoint);
+  const pin = body.identitySpkiSha256, now = new Date();
+  const listedChanged = device.identitySpkiSha256 !== pin || device.routeDescriptor !== body.descriptor || device.accountPairing !== body.accountPairing;
+  // S6: the pin this PC last published, from its history (or, before the history began, its record).
+  const lastPin = (await prisma.appBridgePinHistory.findMany({ where: { hostDeviceId: device.id }, orderBy: { firstSeenAt: "desc" }, take: 1, select: { identitySpkiSha256: true } }))[0]?.identitySpkiSha256
+    ?? device.identitySpkiSha256 ?? null;
   await prisma.appBridgeDevice.update({ where: { id: device.id }, data: {
-    identitySpkiSha256: body.identitySpkiSha256, routeDescriptor: body.descriptor as string, lanEndpoint, accountPairing: body.accountPairing, routeUpdatedAt: new Date(),
+    identitySpkiSha256: pin, routeDescriptor: body.descriptor as string, lanEndpoint, accountPairing: body.accountPairing, routeUpdatedAt: now,
   } });
+  if (lastPin !== pin) {
+    await prisma.appBridgePinHistory.create({ data: { hostDeviceId: device.id, identitySpkiSha256: pin, firstSeenAt: now } });
+    // A first pin is the baseline; a different one is a change the owner should see (pins are public key hashes).
+    if (lastPin !== null) {
+      await prisma.accountAudit.create({ data: { accountId: device.accountId, eventType: "appbridge.pin_changed", detail: { hostDeviceId: device.id, from: lastPin, to: pin } } }).catch(() => {});
+    }
+  }
+  // What phones see changed (the pin, the signed route or the switch): nudge them to re-read the PC list.
+  if (listedChanged) await noticeHostsChanged(device.accountId);
   return json({ published: true, accountPairing: body.accountPairing });
 });
 
@@ -742,12 +772,43 @@ export const publishRoute = (req: NextRequest) => handle(async () => {
 export const listRemotesForHost = (req: NextRequest) => handle(async () => {
   const { device } = await deviceContext(req, "appbridge.host.relay");
   if (device.role !== "host") fail(403, "scope");
+  // `?v=2` adds each remote's installation and whether its unlock is held (S4, S5); v1 (no `v`) is exactly as it was.
+  const v = req.nextUrl.searchParams.get("v");
+  if (v !== null && v !== "2") fail(400, "invalid_request");
   const remotes = await prisma.appBridgeDevice.findMany({
     where: { accountId: device.accountId, role: "remote", revokedAt: null, enabled: true }, orderBy: { createdAt: "asc" }, take: 50,
-    select: { id: true, label: true, connectorSpki: true, connectorSpkiSha256: true, createdAt: true },
+    select: { id: true, label: true, connectorSpki: true, connectorSpkiSha256: true, createdAt: true, installationId: true, unlockApprovedAt: true },
   });
+  if (v === "2") {
+    return json({ remotes: remotes.map(r => ({ deviceId: r.id, label: r.label, connectorSpki: r.connectorSpki, connectorSpkiSha256: r.connectorSpkiSha256,
+      registeredAt: r.createdAt.toISOString(), installationId: r.installationId ?? null, unlockHeld: !r.unlockApprovedAt })) });
+  }
   return json({ remotes: remotes.map(r => ({ deviceId: r.id, label: r.label, connectorSpki: r.connectorSpki, connectorSpkiSha256: r.connectorSpkiSha256, registeredAt: r.createdAt.toISOString() })) });
 });
+
+/**
+ * S4: the PCs at which this remote's installation is blocked: a PC withdrew a pairing with some remote of the same
+ * installation (this one or a sibling) and no remote of it holds a live pairing there. A pairing withdrawn because its
+ * remote was revoked (the dashboard's Remove, or Unregister: withdrawn at the very moment of the revocation) is not the
+ * PC's block. Empty for a remote with no installation: every remote registered by a code today.
+ */
+async function installationBlocks(db: Pick<Prisma.TransactionClient, "appBridgeDevice" | "appBridgePairing">,
+  remote: Pick<AppBridgeDevice, "id" | "accountId" | "installationId">): Promise<Set<string>> {
+  if (!remote.installationId) return new Set();
+  const siblings = await db.appBridgeDevice.findMany({ where: { accountId: remote.accountId, role: "remote", installationId: remote.installationId }, select: { id: true, revokedAt: true }, take: 200 });
+  const revokedAt = new Map(siblings.map(s => [s.id, s.revokedAt]));
+  if (!revokedAt.has(remote.id)) revokedAt.set(remote.id, null);
+  const pairings = await db.appBridgePairing.findMany({ where: { remoteDeviceId: { in: [...revokedAt.keys()] } }, select: { hostDeviceId: true, remoteDeviceId: true, withdrawnAt: true } });
+  const blocked = new Set<string>(), live = new Set<string>();
+  for (const p of pairings) {
+    if (!p.withdrawnAt) { live.add(p.hostDeviceId); continue; }
+    const gone = revokedAt.get(p.remoteDeviceId);
+    if (gone && gone.getTime() === p.withdrawnAt.getTime()) continue;
+    blocked.add(p.hostDeviceId);
+  }
+  for (const h of live) blocked.delete(h);
+  return blocked;
+}
 
 /**
  * GET /devices/self/hosts — for a phone: the account's PCs that can be reached through the relay, with what the
@@ -772,6 +833,7 @@ export const listHostsForRemote = (req: NextRequest) => handle(async () => {
     }),
     prisma.appBridgePairing.findMany({ where: { remoteDeviceId: device.id }, select: { hostDeviceId: true, enrollmentId: true, withdrawnAt: true } }),
   ]);
+  const blocked = await installationBlocks(prisma, device);
   // A live pairing takes precedence over withdrawn history for the same PC.
   const byHost = new Map<string, (typeof pairings)[number]>();
   for (const pairing of pairings) {
@@ -785,8 +847,8 @@ export const listHostsForRemote = (req: NextRequest) => handle(async () => {
         hostDeviceId: h.id, label: h.label, identitySpkiSha256: h.identitySpkiSha256, descriptor: h.routeDescriptor, lanEndpoint: h.lanEndpoint,
         routeUpdatedAt: h.routeUpdatedAt?.toISOString() ?? null,
         paired: !!live, enrollmentId: live?.enrollmentId ?? null,
-        canEnrol: !pairing && h.accountPairing,
-        revokedThere: !!pairing && !live,
+        canEnrol: !pairing && h.accountPairing && !blocked.has(h.id),
+        revokedThere: (!!pairing && !live) || (!pairing && blocked.has(h.id)),
       };
     }),
   });
@@ -817,8 +879,8 @@ const hostsWaiters = new Map<string, number>();
  * `online` while it holds a live presence lease. `version` is the first 16 hex of the SHA-256 of the canonical `hosts`
  * JSON, so it changes exactly when anything a phone would show changes.
  */
-export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId">, now = new Date()): Promise<{ version: string; hosts: HostV2[] }> {
-  const [hosts, pairings, presence, source] = await Promise.all([
+export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId" | "installationId">, now = new Date()): Promise<{ version: string; hosts: HostV2[] }> {
+  const [hosts, pairings, presence, source, blocked] = await Promise.all([
     prisma.appBridgeDevice.findMany({
       where: { accountId: device.accountId, role: "host", revokedAt: null },
       select: { id: true, label: true, enabled: true, relayEnabled: true, identitySpkiSha256: true, routeDescriptor: true, lanEndpoint: true, routeUpdatedAt: true, accountPairing: true },
@@ -827,6 +889,7 @@ export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId">,
     prisma.appBridgePairing.findMany({ where: { remoteDeviceId: device.id }, select: { hostDeviceId: true, enrollmentId: true, withdrawnAt: true } }),
     prisma.appBridgeLease.findMany({ where: { accountId: device.accountId, purpose: "presence", expiresAt: { gt: now } }, select: { hostDeviceId: true } }),
     remoteAccessSource(prisma, device.accountId, now),
+    installationBlocks(prisma, device),
   ]);
   const byHost = new Map<string, (typeof pairings)[number]>();
   for (const pairing of pairings) {
@@ -844,8 +907,8 @@ export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId">,
       hostDeviceId: h.id, label: h.label, identitySpkiSha256: h.identitySpkiSha256 ?? null, descriptor: h.routeDescriptor ?? null, lanEndpoint: h.lanEndpoint ?? null,
       routeUpdatedAt: h.routeUpdatedAt?.toISOString() ?? null,
       paired: !!live, enrollmentId: live?.enrollmentId ?? null,
-      canEnrol: reachable && h.accountPairing && !pairing,
-      revokedThere: !!pairing && !live,
+      canEnrol: reachable && h.accountPairing && !pairing && !blocked.has(h.id),
+      revokedThere: (!!pairing && !live) || (!pairing && blocked.has(h.id)),
       online: online.has(h.id), reachable, reason,
     };
   });
@@ -1280,9 +1343,16 @@ export const mintDeviceCode = (req: NextRequest) => handle(async () => {
   return json({ code, expiresAt: expiresAt.toISOString() });
 });
 
-/** GET /account/devices — the account's AppBridge devices and remote-access state. */
+/**
+ * GET /account/devices — the account's AppBridge devices and remote-access state. `?v=2` adds, on every device, exactly
+ * `unlockHeld` (a remote waiting for unlock approval, S5; false for a PC) and `fingerprintChangedAt` (a PC whose identity
+ * pin changed: when the current one was first seen, S6; else null). v1 (no `v`) is exactly as it was.
+ */
 export const listDevices = (req: NextRequest) => handle(async () => {
   const account = await accountContext(req, false);
+  const v = req.nextUrl.searchParams.get("v");
+  if (v !== null && v !== "2") fail(400, "invalid_request");
+  if (v === "2") return json(await devicesV2(account.id));
   const [devices, source] = await Promise.all([
     prisma.appBridgeDevice.findMany({
       where: { accountId: account.id }, orderBy: [{ revokedAt: { sort: "desc", nulls: "first" } }, { createdAt: "desc" }, { id: "asc" }], take: 200,
@@ -1297,6 +1367,101 @@ export const listDevices = (req: NextRequest) => handle(async () => {
       connectorSpkiSha256: d.connectorSpkiSha256, createdAt: d.createdAt, revokedAt: d.revokedAt,
       ...(d.role === "host" ? { routePublishedAt: d.routeUpdatedAt ?? null, accountPairing: d.accountPairing } : {}) })),
   });
+});
+
+async function devicesV2(accountId: string) {
+  const [devices, source] = await Promise.all([
+    prisma.appBridgeDevice.findMany({
+      where: { accountId }, orderBy: [{ revokedAt: { sort: "desc", nulls: "first" } }, { createdAt: "desc" }, { id: "asc" }], take: 200,
+      select: { id: true, role: true, label: true, relayEnabled: true, enabled: true, connectorSpkiSha256: true,
+        createdAt: true, revokedAt: true, routeUpdatedAt: true, accountPairing: true, unlockApprovedAt: true },
+    }),
+    remoteAccessSource(prisma, accountId),
+  ]);
+  const hostIds = devices.filter(d => d.role === "host").map(d => d.id);
+  const pins = hostIds.length ? await prisma.appBridgePinHistory.findMany({ where: { hostDeviceId: { in: hostIds } }, orderBy: { firstSeenAt: "desc" }, take: 2000,
+    select: { hostDeviceId: true, firstSeenAt: true } }) : [];
+  const changedAt = new Map<string, Date>(), seen = new Map<string, number>();
+  for (const p of pins) {
+    seen.set(p.hostDeviceId, (seen.get(p.hostDeviceId) ?? 0) + 1);
+    const latest = changedAt.get(p.hostDeviceId);
+    if (!latest || p.firstSeenAt > latest) changedAt.set(p.hostDeviceId, p.firstSeenAt);
+  }
+  return {
+    rollout: rolloutOn(), entitled: !!source,
+    devices: devices.map(d => ({ id: d.id, role: d.role, label: d.label, relayEnabled: d.relayEnabled, enabled: d.enabled,
+      connectorSpkiSha256: d.connectorSpkiSha256, createdAt: d.createdAt, revokedAt: d.revokedAt,
+      ...(d.role === "host" ? { routePublishedAt: d.routeUpdatedAt ?? null, accountPairing: d.accountPairing } : {}),
+      unlockHeld: d.role === "remote" && !d.revokedAt && !d.unlockApprovedAt,
+      fingerprintChangedAt: d.role === "host" && (seen.get(d.id) ?? 0) > 1 ? changedAt.get(d.id)!.toISOString() : null })),
+  };
+}
+
+// ── Unlock held until approved (S5, ruling 2) ───────────────────────────────
+
+/** A remote that may approve others: itself approved. A held remote is 403 unlock_held, a PC 403 scope. */
+async function unlockApprover(req: NextRequest): Promise<AppBridgeDevice> {
+  const { device } = await deviceContext(req, "appbridge.relay.pass");
+  if (device.role !== "remote") fail(403, "scope");
+  if (!device.unlockApprovedAt) fail(403, "unlock_held");
+  return device;
+}
+
+/**
+ * GET /devices/self/unlock-requests — for an approved phone or laptop: the account's devices waiting for unlock
+ * approval, oldest first. Exactly `{ requests: [{ deviceId, label, registeredAt }] }`.
+ */
+export const listUnlockRequests = (req: NextRequest) => handle(async () => {
+  const device = await unlockApprover(req);
+  const held = await prisma.appBridgeDevice.findMany({
+    where: { accountId: device.accountId, role: "remote", revokedAt: null, enabled: true, unlockApprovedAt: null },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 50, select: { id: true, label: true, createdAt: true },
+  });
+  return json({ requests: held.map(d => ({ deviceId: d.id, label: d.label, registeredAt: d.createdAt.toISOString() })) });
+});
+
+/** Approve unlock for one held remote of the account. 404 for anything else; approving an approved one changes nothing. */
+async function approveUnlock(accountId: string, deviceId: string, by: { approver: "device"; deviceId: string } | { approver: "dashboard" },
+  beforeWrite?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
+  const changed = await serializableTx(async tx => {
+    const target = await tx.appBridgeDevice.findUnique({ where: { id: deviceId } });
+    if (!target || target.accountId !== accountId || target.role !== "remote" || target.revokedAt) fail(404, "not_found");
+    if (target.unlockApprovedAt) return false;
+    if (beforeWrite) await beforeWrite(tx);
+    const won = await tx.appBridgeDevice.updateMany({ where: { id: deviceId, unlockApprovedAt: null }, data: { unlockApprovedAt: new Date() } });
+    return won.count === 1;
+  });
+  if (changed) {
+    await prisma.accountAudit.create({ data: { accountId, eventType: "appbridge.unlock_approved",
+      detail: by.approver === "device" ? { deviceId, by: "device", approverDeviceId: by.deviceId } : { deviceId, by: "dashboard" } } }).catch(() => {});
+  }
+}
+
+/** POST /devices/self/unlock-requests/{deviceId}/approve — an approved phone or laptop approves a held one. 204. */
+export const approveUnlockFromDevice = (req: NextRequest, deviceId: string) => handle(async () => {
+  const device = await unlockApprover(req);
+  id(deviceId);
+  limit("appbridge:unlock", device.id, 30, 60_000);
+  await approveUnlock(device.accountId, deviceId, { approver: "device", deviceId: device.id });
+  return new NextResponse(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+});
+
+/**
+ * POST /account/devices/{id}/approve-unlock — the dashboard approves a held device, behind the passkey step-up
+ * (approve_unlock, target: the device id). Always needs a passkey: with APPROVAL_STEP_UP=off it is refused (step_up_off),
+ * and an approved device can still approve. The grant is spent only once every other check passed. 204.
+ */
+export const approveUnlockFromDashboard = (req: NextRequest, deviceId: string) => handle(async () => {
+  const account = await accountContext(req, true);
+  id(deviceId);
+  if (!stepUpEnforced()) fail(403, "step_up_off");
+  const grant = req.headers.get(STEP_UP_HEADER);
+  // In the approval's own transaction: a re-run after a conflict never finds the grant already spent.
+  await approveUnlock(account.id, deviceId, { approver: "dashboard" }, async tx => {
+    const refusal = await requireStepUp(tx, { accountId: account.id, action: "approve_unlock", targetId: deviceId, grant, now: new Date() });
+    if (refusal) fail(refusal.status, refusal.error);
+  });
+  return new NextResponse(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 });
 
 /**
@@ -1317,13 +1482,16 @@ async function revokeInTx(tx: Prisma.TransactionClient, deviceId: string, now: D
 export const revokeDevice = (req: NextRequest, deviceId: string) => handle(async () => {
   const account = await accountContext(req, true);
   id(deviceId);
+  let revokedHost = false;
   await serializableTx(async tx => {
     const device = await tx.appBridgeDevice.findUnique({ where: { id: deviceId } });
     if (!device || device.accountId !== account.id) fail(404, "not_found");
     if (device.revokedAt) return;
     await revokeInTx(tx, deviceId, new Date());
+    revokedHost = device.role === "host";
   });
   await prisma.accountAudit.create({ data: { accountId: account.id, eventType: "appbridge.device_revoked", detail: { deviceId } } }).catch(() => {});
+  if (revokedHost) await noticeHostsChanged(account.id);
   return new NextResponse(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 });
 

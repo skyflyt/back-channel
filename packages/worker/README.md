@@ -69,6 +69,13 @@ the task, which ends the launcher, also stops the worker within about 5 seconds.
 an install: it stops a running worker (`stop`), installs the new launcher and task action (keeping the task's
 schedule and enabled state), and starts the task again if the worker was running.
 
+The code is a **worker code** ("Connect a worker on a PC" on the dashboard): it mints a `worker` key, which reaches
+only the routes this CLI calls and can never sign in to the dashboard or mint keys. A worker set up before worker
+keys holds a full key. To re-issue it, run the bootstrap again and enter a code from **Re-issue** on that worker's row
+(press Enter instead to keep the current key). The bootstrap runs `rekey`: the new key is enrolled with the same
+public keys and saved, then the old key revokes itself (`DELETE /api/agents/self`). The agent id is new, so a PC that
+pinned this worker's old id must `trust` its new peer JSON again; its own keys and fingerprint are unchanged.
+
 `stop` ends the worker running on this state directory and prints `{ "stopped": true, "wasRunning": true|false }`.
 It first checks that the process in `worker.lock` is a node running this CLI's `run` for this `--state` (another
 install of this CLI counts, so an update can stop the old one); anything else is `not_this_worker`, and nothing is
