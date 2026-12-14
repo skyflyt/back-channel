@@ -121,11 +121,16 @@ try{
  assert.ok(perPc.every(g=>g._count<=4),'4 per PC holds under contention');
  console.log('PASS: a laptop on several PCs: 4 per PC and 8 in total hold under concurrent redeems, no 503');
 
- // A PC reconnecting its waiting connection: the per-account presence cap (4) holds under contention too.
+ // A PC reconnecting its waiting connection: the per-account presence cap holds under contention too. Since
+ // same-account access Phase 1 the cap is max(4, relay-on PCs + 2) (presenceCap() in src/lib/appbridge.ts), not a
+ // flat 4: this account now has three relay-on PCs (host and the two above), so the cap is 5. Two held, four racing:
+ // exactly three more are admitted, and never a sixth.
+ const relayOnPcs=await prisma.appBridgeDevice.count({where:{accountId:account.id,role:'host',revokedAt:null,enabled:true,relayEnabled:true}});
+ assert.equal(relayOnPcs,3,'three relay-on PCs at this point');
  for(let i=0;i<2;i++)assert.equal((await redeem(await presencePass(),'presence',host.key.fp)).status,200);
  const presence=await together(4,()=>presencePass());
- assert.deepEqual(statuses(await Promise.all(presence.map(p=>redeem(p,'presence',host.key.fp)))),[200,200,409,409]);
- assert.equal(await leases('presence'),4);
+ assert.deepEqual(statuses(await Promise.all(presence.map(p=>redeem(p,'presence',host.key.fp)))),[200,200,200,409]);
+ assert.equal(await leases('presence'),Math.max(4,relayOnPcs+2),'the presence cap (relay-on PCs + 2) holds under contention');
  console.log('PASS: concurrent presence redeems never surface a 503, and the presence cap holds');
 
  // Device takeover (Skylar, 2026-09-25). Three remotes relayed at once: a fourth is told at pass issue
@@ -164,7 +169,7 @@ try{
  assert.deepEqual(statuses(await Promise.all(racedPasses.map((p,i)=>redeem(p,'session',phones[3+i].key.fp)))),[200,409],"redeem's 3-remote limit is the backstop");
  const relayed=await prisma.appBridgeLease.findMany({where:{accountId:account.id,purpose:'session',expiresAt:{gt:new Date()}},select:{remoteDeviceId:true},distinct:['remoteDeviceId']});
  assert.equal(relayed.length,3,'never a fourth remote');
- assert.equal(await leases('presence'),4,'presence leases are never displaced');
+ assert.equal(await leases('presence'),Math.max(4,relayOnPcs+2),'presence leases are never displaced');
  console.log('PASS: concurrent takeovers of one device take it over once, never 503, and never admit a fourth remote');
 
  // Remote app sessions (docs/remote-app-sessions.md): the PC's "agent" lease under contention. With three

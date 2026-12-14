@@ -600,7 +600,9 @@ test("presence cap: at most 4 live presence leases per account, refused with 409
   assert.equal(over.status, 409); assert.deepEqual(await over.json(), { error: "refused" });
   assert.equal((await redeem(fifth, "presence", host.key.fp)).status, 403, "the refused pass was still consumed");
   const host2 = await register("host"); await setRelay(host2, true);
-  assert.equal((await redeem(await presencePass(host2), "presence", host2.key.fp)).status, 409, "the cap is per account, not per PC");
+  // S2: a PC with no lease on an account at its cap is told at pass issue, with a reason it can show.
+  const refusedAtIssue = await (await routes.presence()).POST(req("POST", {}, bearer(host2.credential)));
+  assert.equal(refusedAtIssue.status, 409); assert.deepEqual(await refusedAtIssue.json(), { error: "presence_capacity" }, "the cap is per account, not per PC");
   assert.equal((await redeem((await (await sessionPass(remote, host.deviceId)).json()).pass, "session", remote.key.fp)).status, 200, "sessions have their own caps");
   noContent(await release(leases[0]));
   assert.equal((await redeem(await presencePass(host2), "presence", host2.key.fp)).status, 200, "a released slot is free at once");
@@ -1824,4 +1826,167 @@ test("account pairing: the route publish body is read under the streaming cap, s
     body: new ReadableStream({ start(c) { for (let i = 0; i < big.length; i += 1024) c.enqueue(new TextEncoder().encode(big.slice(i, i + 1024))); c.close(); } }), duplex: "half" } as RequestInit);
   assert.equal((await (await routeRoutes.publish()).PUT(chunked)).status, 413);
   assert.equal(tables.device.find((d: any) => d.id === host.deviceId).routeDescriptor, null, "nothing stored");
+});
+
+// ── Same-account access, Phase 1 (build contract S1, S2) ──
+
+/** A remote's GET on the PC list with a query string (v2, wait, since). */
+async function hostsQuery(remote: { credential: string }, query: string) {
+  return (await routeRoutes.hosts()).GET(new NextRequest(`https://back-channel.app/api/appbridge/v1/devices/self/hosts${query}`, { method: "GET", headers: bearer(remote.credential) }));
+}
+const V2_MEMBERS = ["hostDeviceId", "label", "identitySpkiSha256", "descriptor", "lanEndpoint", "routeUpdatedAt", "paired", "enrollmentId", "canEnrol", "revokedThere", "online", "reachable", "reason"];
+const V1_MEMBERS = ["hostDeviceId", "label", "identitySpkiSha256", "descriptor", "lanEndpoint", "routeUpdatedAt", "paired", "enrollmentId", "canEnrol", "revokedThere"];
+
+test("S1: v2 lists every live PC on the account with exactly its members, reachable and the first reason that applies; v1 is unchanged", async () => {
+  const ready1 = await register("host", "a", "Office PC"); const relayOff = await register("host", "a", "Den");
+  const unpublished = await register("host", "a", "Garage"); const disabled = await register("host", "a", "Old PC");
+  const gone = await register("host", "a", "Gone"); const foreign = await register("host", "b", "Theirs");
+  const remote = await register("remote");
+  await entitle();
+  for (const h of [ready1, unpublished, disabled, gone]) await setRelay(h, true);
+  const id = identityKey(), id2 = identityKey();
+  assert.equal((await publish(ready1, { identitySpkiSha256: id.pinHex, descriptor: id.descriptor(ready1.deviceId), lanEndpoint: "https://192.168.1.20:47641", accountPairing: true })).status, 200);
+  assert.equal((await publish(disabled, { identitySpkiSha256: id2.pinHex, descriptor: id2.descriptor(disabled.deviceId), accountPairing: true })).status, 200);
+  tables.device.find(d => d.id === disabled.deviceId)!.enabled = false;
+  assert.equal((await (await routes.device()).DELETE(req("DELETE", undefined, cookie("a")), params({ id: gone.deviceId }))).status, 204);
+  // Online: a live presence lease. An expired one is not.
+  tables.lease.push({ id: "pres-1", purpose: "presence", accountId: "acct-a", hostDeviceId: ready1.deviceId, remoteDeviceId: null, enrollmentId: null, enrol: false, createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
+  tables.lease.push({ id: "pres-2", purpose: "presence", accountId: "acct-a", hostDeviceId: relayOff.deviceId, remoteDeviceId: null, enrollmentId: null, enrol: false, createdAt: new Date(), expiresAt: new Date(Date.now() - 1) });
+
+  const r = await hostsQuery(remote, "?v=2");
+  assert.equal(r.status, 200); assert.equal(r.headers.get("cache-control"), "no-store");
+  const body = await r.json();
+  assert.deepEqual(Object.keys(body), ["version", "hosts"], "the reply has exactly version and hosts");
+  assert.match(body.version, /^[0-9a-f]{16}$/);
+  assert.equal(body.version, createHash("sha256").update(JSON.stringify(body.hosts)).digest("hex").slice(0, 16), "version is the first 16 hex of the SHA-256 of the canonical hosts JSON");
+  for (const h of body.hosts) assert.deepEqual(Object.keys(h), V2_MEMBERS, "every entry has exactly the v2 members, in order");
+  const by = Object.fromEntries(body.hosts.map((h: Row) => [h.label, h]));
+  assert.deepEqual(Object.keys(by).sort(), ["Den", "Garage", "Office PC", "Old PC"], "disabled, relay-off and unpublished PCs are listed; revoked and other accounts' are not");
+  assert.ok(!JSON.stringify(body).includes(foreign.deviceId) && !JSON.stringify(body).includes(gone.deviceId));
+  assert.deepEqual([by["Office PC"].reachable, by["Office PC"].reason, by["Office PC"].online, by["Office PC"].canEnrol, by["Office PC"].lanEndpoint], [true, null, true, true, "https://192.168.1.20:47641"]);
+  assert.ok(by["Office PC"].descriptor.startsWith("appbridge-route:v1:"));
+  assert.deepEqual([by.Den.reachable, by.Den.reason, by.Den.online, by.Den.canEnrol, by.Den.descriptor, by.Den.identitySpkiSha256], [false, "relay_off", false, false, null, null]);
+  assert.deepEqual([by.Garage.reason, by.Garage.canEnrol, by.Garage.routeUpdatedAt], ["no_route", false, null]);
+  assert.deepEqual([by["Old PC"].reason, by["Old PC"].canEnrol], ["disabled", false], "disabled comes first, ahead of everything else");
+  // The order of reasons: disabled, rollout_off, not_entitled, relay_off, no_route.
+  await entitle("skylar", false);
+  let hosts = (await (await hostsQuery(remote, "?v=2")).json()).hosts as Row[];
+  assert.deepEqual(hosts.map(h => [h.label, h.reason]), [["Office PC", "not_entitled"], ["Den", "not_entitled"], ["Garage", "not_entitled"], ["Old PC", "disabled"]]);
+  process.env.APPBRIDGE_REMOTE_ACCESS = "off";
+  hosts = (await (await hostsQuery(remote, "?v=2")).json()).hosts as Row[];
+  assert.deepEqual(hosts.map(h => h.reason), ["rollout_off", "rollout_off", "rollout_off", "disabled"]);
+  assert.ok(hosts.every(h => h.canEnrol === false && h.reachable === false));
+  process.env.APPBRIDGE_REMOTE_ACCESS = "on"; await entitle();
+
+  // v1 (no query) is exactly what it was: only the relay-on, published, enabled PC, with its ten members.
+  const v1 = await (await hostsFor(remote)).json();
+  assert.deepEqual(Object.keys(v1), ["hosts"]);
+  assert.equal(v1.hosts.length, 1);
+  assert.deepEqual(Object.keys(v1.hosts[0]), V1_MEMBERS);
+  assert.equal(v1.hosts[0].hostDeviceId, ready1.deviceId);
+
+  // paired / revokedThere / canEnrol as in v1; canEnrol needs the PC reachable and the switch on, and no pairing at all.
+  assert.equal((await attest(ready1, remote.deviceId, "enr-9")).status, 204);
+  let office = ((await (await hostsQuery(remote, "?v=2")).json()).hosts as Row[]).find(h => h.label === "Office PC")!;
+  assert.deepEqual([office.paired, office.enrollmentId, office.canEnrol, office.revokedThere], [true, "enr-9", false, false]);
+  assert.equal((await (await routes.pairing()).DELETE(req("DELETE", undefined, bearer(ready1.credential)), params({ enrollmentId: "enr-9" }))).status, 204);
+  office = ((await (await hostsQuery(remote, "?v=2")).json()).hosts as Row[]).find(h => h.label === "Office PC")!;
+  assert.deepEqual([office.paired, office.enrollmentId, office.canEnrol, office.revokedThere], [false, null, false, true]);
+  const remote2 = await register("remote");
+  assert.equal(((await (await hostsQuery(remote2, "?v=2")).json()).hosts as Row[]).find(h => h.label === "Office PC")!.canEnrol, true);
+  assert.equal((await publish(ready1, { identitySpkiSha256: id.pinHex, descriptor: id.descriptor(ready1.deviceId), accountPairing: false })).status, 200);
+  assert.equal(((await (await hostsQuery(remote2, "?v=2")).json()).hosts as Row[]).find(h => h.label === "Office PC")!.canEnrol, false, "the PC's switch off");
+});
+
+test("S1: v2 refuses any other v, a malformed wait or since, a PC's credential, and anything but an ab_ bearer", async () => {
+  const host = await register("host"); const remote = await register("remote");
+  for (const q of ["?v=1", "?v=3", "?v=", "?v=2&wait=26", "?v=2&wait=-1", "?v=2&wait=1.5", "?v=2&since=ABCDEF0123456789", "?v=2&since=abc", "?v=2&wait=5&since=0123456789abcdef0"]) {
+    const r = await hostsQuery(remote, q);
+    assert.equal(r.status, 400, q); assert.deepEqual(await r.json(), { error: "invalid_request" });
+  }
+  assert.equal((await hostsQuery(host, "?v=2")).status, 403, "remotes only");
+  assert.equal((await (await routeRoutes.hosts()).GET(new NextRequest("https://back-channel.app/api/appbridge/v1/devices/self/hosts?v=2", { headers: cookie("a") }))).status, 401);
+  // v1 ignores a query it never read, as before.
+  assert.equal((await hostsQuery(remote, "?wait=5")).status, 200);
+  assert.deepEqual(Object.keys(await (await hostsQuery(remote, "?wait=5")).json()), ["hosts"]);
+});
+
+test("S1: long-poll holds until the version differs from since, re-reading the list, and returns at once when it already differs", async () => {
+  const lib = await import("@/lib/appbridge");
+  lib._setHostsPollMs(20);
+  try {
+    const host = await register("host", "a", "Office PC"); const remote = await register("remote");
+    await entitle(); await setRelay(host, true);
+    const first = await (await hostsQuery(remote, "?v=2")).json();
+    // Already different: no wait at all.
+    let t = Date.now();
+    const at = await (await hostsQuery(remote, "?v=2&wait=25&since=0000000000000000")).json();
+    assert.equal(at.version, first.version); assert.ok(Date.now() - t < 1000, "answered at once");
+    // Unchanged for the whole wait: the same list after the wait runs out.
+    t = Date.now();
+    const same = await (await hostsQuery(remote, `?v=2&wait=1&since=${first.version}`)).json();
+    assert.equal(same.version, first.version); assert.ok(Date.now() - t >= 900, "held for the wait");
+    // A change during the wait: answered with the new list well before the wait ends.
+    t = Date.now();
+    const pending = hostsQuery(remote, `?v=2&wait=10&since=${first.version}`);
+    await new Promise(r => setTimeout(r, 60));
+    tables.lease.push({ id: "pres-x", purpose: "presence", accountId: "acct-a", hostDeviceId: host.deviceId, remoteDeviceId: null, enrollmentId: null, enrol: false, createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
+    const changed = await (await pending).json();
+    assert.notEqual(changed.version, first.version);
+    assert.equal(changed.hosts[0].online, true, "the PC came online");
+    assert.ok(Date.now() - t < 5000, "returned on the change, not at the deadline");
+    // Without since, wait is a plain read.
+    t = Date.now();
+    assert.equal((await hostsQuery(remote, "?v=2&wait=5")).status, 200); assert.ok(Date.now() - t < 1000);
+  } finally { lib._setHostsPollMs(2000); }
+});
+
+test("S2: the presence cap is max(4, relay-on PCs + 2), answered at pass issue with 409 presence_capacity; redeem keeps it as the backstop", async () => {
+  await entitle();
+  const presence = async (h: { credential: string }) => (await routes.presence()).POST(req("POST", {}, bearer(h.credential)));
+  const takePresence = async (h: { credential: string; key: { fp: string } }) => {
+    const p = await presence(h); assert.equal(p.status, 200);
+    return redeem((await p.json()).pass, "presence", h.key.fp);
+  };
+  const hosts = [] as Awaited<ReturnType<typeof register>>[];
+  for (let i = 0; i < 5; i++) { const h = await register("host"); await setRelay(h, true); hosts.push(h); }
+  // A PC whose relay is off, a disabled one and a revoked one never raise the cap.
+  const off = await register("host"); const dis = await register("host"); await setRelay(dis, true); tables.device.find(d => d.id === dis.deviceId)!.enabled = false;
+  const rev = await register("host"); await setRelay(rev, true);
+  assert.equal((await (await routes.device()).DELETE(req("DELETE", undefined, cookie("a")), params({ id: rev.deviceId }))).status, 204);
+  void off;
+  // Five relay-on PCs: cap 7. Each takes its lease, and two reconnect while their old lease is still live.
+  for (const h of hosts) assert.equal((await takePresence(h)).status, 200);
+  assert.equal((await takePresence(hosts[0])).status, 200);
+  assert.equal((await takePresence(hosts[1])).status, 200);
+  assert.equal(tables.lease.filter(l => l.purpose === "presence").length, 7);
+  // At the cap, a PC that holds a lease still gets its pass (a reconnect), but redeem refuses it: the backstop.
+  const backstop = await presence(hosts[2]);
+  assert.equal(backstop.status, 200, "a PC holding a live lease always gets its pass");
+  const refused = await redeem((await backstop.json()).pass, "presence", hosts[2].key.fp);
+  assert.equal(refused.status, 409); assert.deepEqual(await refused.json(), { error: "refused" });
+  // A sixth relay-on PC raises the cap to 8, so it gets its lease; a seventh then finds the account full at issue.
+  const sixth = await register("host"); await setRelay(sixth, true);
+  assert.equal((await takePresence(sixth)).status, 200);
+  const seventh = await register("host"); await setRelay(seventh, true);
+  // Cap is now 9 (7 relay-on + 2), 8 live: the seventh fits too; one more PC with relay off does not raise it.
+  assert.equal((await takePresence(seventh)).status, 200);
+  const eighth = await register("host"); await setRelay(eighth, true);
+  // 8 relay-on: cap 10, 9 live: fits.
+  assert.equal((await takePresence(eighth)).status, 200);
+  await setRelay(eighth, false); await setRelay(eighth, true); // switching does not change the count
+  const ninth = await register("host"); await setRelay(ninth, true);
+  // 9 relay-on: cap 11, 10 live: fits; then the account is at 11 = cap.
+  assert.equal((await takePresence(ninth)).status, 200);
+  assert.equal((await takePresence(hosts[3])).status, 409, "the reconnect spare is used up: redeem refuses");
+  // Turning a PC's relay off lowers the cap: a PC without a lease is now told at issue.
+  await setRelay(hosts[4], false);
+  const tenth = await register("host"); await setRelay(tenth, true);
+  const told = await presence(tenth);
+  assert.equal(told.status, 409); assert.deepEqual(await told.json(), { error: "presence_capacity" });
+  assert.equal(tables.pass.filter(p => p.purpose === "presence" && p.hostDeviceId === tenth.deviceId).length, 0, "no pass is issued");
+  // A released lease frees its slot at once.
+  const leaseOf = tables.lease.find(l => l.purpose === "presence" && l.hostDeviceId === hosts[0].deviceId)!;
+  noContent(await release(leaseOf.id));
+  assert.equal((await takePresence(tenth)).status, 200);
 });

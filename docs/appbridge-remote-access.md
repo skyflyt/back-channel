@@ -110,10 +110,11 @@ All routes are under `/api/appbridge/v1`.
 | `PUT /hosts/self/pairings/{enrollmentId}` | `appbridge.host.relay` | `{ remoteDeviceId, enrol? }` (`enrol: true` only from the PC's account path) | `204`. Idempotent; a withdrawn enrollment is never revived (`409`). Host devices only (`403 scope` otherwise, whatever the credential's scopes). |
 | `PUT /hosts/self/route` | `appbridge.host.relay` | `{ identitySpkiSha256, descriptor, lanEndpoint?, accountPairing }` | `{ published, accountPairing }`. Account pairing (below): the PC publishes its inner-TLS pin, its signed route descriptor (verified here: the embedded key hashes to the pin, the signature holds, `targetId` is this device; else `400 route_key_mismatch` / `route_signature` / `route_target`) and its owner's switch. Host devices only. |
 | `GET /hosts/self/remotes` | `appbridge.host.relay` | — | `{ remotes: [{ deviceId, label, connectorSpki, connectorSpkiSha256, registeredAt }] }`: the account's live phones and the connector key registered for each, for the PC to check an account-pairing challenge against. Host devices only. |
-| `GET /devices/self/hosts` | `appbridge.relay.pass` | — | `{ hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere }] }`: the account's relay-on PCs that published a route. Remote devices only. |
+| `GET /devices/self/hosts` | `appbridge.relay.pass` | — | `{ hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere }] }`: the account's relay-on PCs that published a route. Remote devices only. Unchanged by v2. |
+| `GET /devices/self/hosts?v=2[&wait=N&since=V]` | `appbridge.relay.pass` | — | `{ version, hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere, online, reachable, reason }] }`: **every** live PC on the account, with why it can't be reached. See **The PC list, v2** below. Remote devices only. |
 | `DELETE /hosts/self/pairings/{enrollmentId}` | `appbridge.host.relay` | — | `204`. Host devices only. |
 | `GET /hosts/self/pairings` | `appbridge.host.relay` | — | `{ pairings: [{ enrollmentId, remoteDeviceId, attestedOnEnrolLeg, attestedAt }] }`: this PC's live pairings. `attestedOnEnrolLeg` is `true` only when the PC's attest said `enrol: true` while an enrol leg between exactly that PC and that remote was live; `false` when those did not both hold (no evidence of account pairing, not proof of a pairing on the PC's network); `null` for a pairing attested before 2026-10-24. Host devices only. |
-| `POST /relay/presence-passes` | `appbridge.relay.presence` | `{}` | `{ pass, expiresAt, relay }` |
+| `POST /relay/presence-passes` | `appbridge.relay.presence` | `{}` | `{ pass, expiresAt, relay }`, or `409 presence_capacity` when this PC holds no live presence lease and the account is at its presence cap (see **Presence cap** under the relay routes). |
 | `POST /relay/passes` | `appbridge.relay.pass` | `{ hostDeviceId, enrollmentId, takeover? }` or `{ hostDeviceId, enrol: true, takeover? }` | `{ pass, expiresAt, relay }`, or `409 devices_busy` with the busy devices: see **Device limit and takeover** below. `enrol` (account pairing): a leg to a PC this phone has no pairing with, so the PC can enrol it over the relay; `403 enrol_off` while the PC's switch is off or it published no route, `403 enrol_revoked` for a phone that PC revoked, `409 already_paired` for a phone it still trusts; at most 10 issued an hour per phone and PC (refusals cost nothing). |
 | `POST /relay/agent-passes` | `appbridge.relay.presence` | `{ sessionId }` | `{ pass, expiresAt, relay }` for an "agent" lease: a PC's standing to let an agent use an app on it, for one remote app session its owner approved. `403 session_inactive` unless that session is approved, running, not paused and in time; `404` if it is not this PC's. Host devices only. See docs/remote-app-sessions.md. |
 | `POST /relay/support-passes` | none: the temporary support client's own `abs_` credential (never a device's) | `{}` | `{ pass, expiresAt, relay }` for a "support" lease: the helper's standing at the relay for the one support session it redeemed, while the helped person has allowed it. `403 session_inactive` before Allow, after Stop or once time is up. See docs/remote-support.md. |
@@ -142,6 +143,35 @@ Details:
   ends every credential, including one in its grace period.
 - A refused gate is `403` with one of `rollout_off`, `not_entitled`, `relay_off`, `device_revoked`,
   `not_paired`, `enrol_off` or `enrol_revoked`, or `409 already_paired`. A PC outside the caller's account is `404`.
+  A presence pass can also be `409 presence_capacity`.
+
+#### The PC list, v2 (2026-12-14)
+
+v1 of `GET /devices/self/hosts` hides a PC whose relay is off or that has not published a route, so a phone can't
+tell a missing PC from a broken one. Both the Windows client and Android parse that reply strictly: one extra member
+on any entry rejects the whole list. So v2 is asked for explicitly, and v1 (no query) stays exactly as it was.
+
+- **Request:** `GET /devices/self/hosts?v=2`, optionally with `&wait=N&since=V`. Remote devices only. Any other `v`
+  (including `v=1`) is `400 invalid_request`, and so is a `wait` outside 0 to 25 or a `since` that is not 16 lowercase
+  hex.
+- **Reply, exactly:** `{ "version": "<16 lowercase hex>", "hosts": [entry, …] }`, at most 50 entries, oldest PC first.
+- **Entry, exactly these members, in this order:** `hostDeviceId`, `label`, `identitySpkiSha256` (or `null`),
+  `descriptor` (or `null`), `lanEndpoint` (or `null`), `routeUpdatedAt` (or `null`), `paired`, `enrollmentId` (or
+  `null`), `canEnrol`, `revokedThere`, `online`, `reachable`, `reason`.
+- **Which PCs:** every host on the account that is not revoked, **including** disabled, relay-off and unpublished
+  ones. Never another account's.
+- **`reason`** is the first that applies of `"disabled"`, `"rollout_off"`, `"not_entitled"`, `"relay_off"`,
+  `"no_route"` (no published route or identity pin), else `null`. **`reachable`** is `reason === null`.
+- **`canEnrol`** is: reachable, the PC's *devices on my account connect on first contact* switch is on, and this phone
+  has no pairing with it at all (live or withdrawn). `paired`, `enrollmentId` and `revokedThere` mean what they mean in
+  v1.
+- **`online`** is true while the PC holds a live presence lease at the relay.
+- **`version`** is the first 16 hex characters of the SHA-256 of the canonical JSON of `hosts`, so it changes exactly
+  when anything a phone would show changes.
+- **Long-poll:** with `wait` (0 to 25 seconds) and `since` (the last reply's `version`), the reply is held until the
+  version differs from `since`, re-read about every 2 seconds, or the wait runs out; then the current list is returned
+  either way. If it already differs, the reply is immediate. Without `since`, `wait` is ignored. At most 20 phones of one
+  account wait at once; past that the read is `429 rate_limited`.
 
 #### Device limit and takeover (Skylar, 2026-09-25)
 
@@ -231,10 +261,16 @@ dashboard cookie all get `401`.
   - The relay ends a superseded leg at its next renewal (`404`, within a minute).
 - All the limits are counted from the account's live leases in the redeem's serializable transaction.
   Racing redeems conflict and are re-run, so they cannot overshoot a limit.
-- **Presence cap:** a presence redemption is refused with `409` when the account already holds 4 live
-  presence leases (one per PC, plus spares for a PC that reconnects before the relay has released its
-  old lease). Checked in the same serializable transaction as the other caps; the pass is still
-  consumed.
+- **Presence cap** (2026-12-14): the account's cap is `max(4, relay-on PCs + 2)`, where a relay-on PC is a host
+  that is not revoked, is enabled and has its relay switch on. That is one waiting connection per PC plus two spares
+  for PCs that reconnect before the relay has released their old lease. (It was a flat 4, so an account with four
+  relay-on PCs could lose one at each hourly lease rotation, and a fifth never got presence.)
+  - **At pass issue** (`POST /relay/presence-passes`): a PC that holds no live presence lease, on an account already
+    at its cap, gets `409 presence_capacity` and no pass. The relay turns a redeem's `409` into a bare `429`, so this
+    is where the PC can learn why. A PC that already holds a live lease always gets its pass.
+  - **At redemption:** a presence redemption is refused with `409` when the account's live presence leases have
+    reached the same cap. Checked in the same serializable transaction as the other caps; the pass is still
+    consumed. This is the backstop for passes issued concurrently.
 - **Support leases** (`purpose: "support"`, docs/remote-support.md): the temporary support client is not a device.
   Its pass names its session; the grant's `hostDeviceId` is the session's ephemeral relay identity (`support_` + 22
   characters, never a device id), `hostConnectorSpkiSha256` the key pinned when it redeemed its code, and it adds
@@ -277,7 +313,8 @@ word plus a check the person can make:
 1. **The PC publishes** (`PUT /hosts/self/route`) what the QR used to carry: its identity pin, its signed route
    descriptor and its LAN origin, with its owner's switch *phones on my Back Channel account can connect without
    pairing here*. Back Channel verifies the descriptor against the pin and this device before serving it.
-2. **The phone lists the account's PCs** (`GET /devices/self/hosts`) and asks for an **enrol pass** to one it has no
+2. **The phone lists the account's PCs** (`GET /devices/self/hosts`, or `?v=2` for every PC with why it can't be
+   reached) and asks for an **enrol pass** to one it has no
    pairing with (`POST /relay/passes { hostDeviceId, enrol: true }`). The gate admits it only while the switch is on,
    the route is published, this PC never revoked this phone, and this phone has no live pairing with it (a trusted phone
    never re-enrols: the PC would issue its default grant over the owner's). The grant names no enrollment: **the relay

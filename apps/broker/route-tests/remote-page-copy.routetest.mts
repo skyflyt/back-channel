@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ADD_CHOICE, ADD_DEVICE_HINT, ANY_CODE_NOTE, CODE_BUTTON, CODE_FOR, ROLE_NOUN, WHERE_TO_ENTER, connectionGuide, deviceRoleLine } from "@/app/account/remote/remote-copy";
+import { ADD_CHOICE, ADD_DEVICE_HINT, ANY_CODE_NOTE, CODE_BUTTON, CODE_FOR, PC_ONLY_NOTE, ROLE_NOUN, WHERE_TO_ENTER, connectionGuide, connectionStatus, deviceRoleLine } from "@/app/account/remote/remote-copy";
 import { HOW_TO } from "@/lib/remote-app/readiness.mjs";
 
 test("the Add flow asks what is being added: an agent, a PC, a phone or laptop", () => {
@@ -50,11 +50,31 @@ test("the connection guide gives the first actionable step using only known acco
   assert.match(connectionGuide({ ...pc, relayEnabled: false }, account, true), /Reachable from anywhere/);
   assert.match(connectionGuide({ ...pc, routePublishedAt: undefined }, account, true), /check its connection settings/);
   assert.match(connectionGuide({ ...pc, routePublishedAt: null }, account, true), /has not published/);
-  assert.match(connectionGuide(pc, account, false), /Add → A phone or laptop/);
+  assert.match(connectionGuide(pc, account, false), /No device can see this PC yet: your account has no phone or laptop registered to reach it\. Use Add → A phone or laptop/);
   assert.match(connectionGuide({ ...pc, accountPairing: false }, account, true), /pairing code from this PC/);
   assert.match(connectionGuide(pc, account, true), /compare its fingerprint/);
 });
 
 test("the agent-readiness how-to for an unregistered PC points at Devices → Add → A PC on the website", () => {
   assert.equal(HOW_TO.registered, `On Windows, open Back Channel on your PC → Account → Connect this PC, with a code from the website: Back Channel → Devices → Add → ${ADD_CHOICE.host}.`);
+});
+
+test("D1: every PC row says plainly whether it is ready or what stands in the way, and a PCs-only account is told why nothing sees them", () => {
+  const pc = { enabled: true, relayEnabled: true, routePublishedAt: "2026-12-01T00:00:00Z", accountPairing: true };
+  const account = { rollout: true, entitled: true };
+  // Every blocking step is not ready; the two last lines are ready (the PC can be reached; pairing is the PC's choice).
+  const blocked: Array<[typeof pc | Record<string, unknown>, typeof account, boolean]> = [[{ ...pc, enabled: false }, account, true], [pc, { ...account, rollout: false }, true],
+    [pc, { ...account, entitled: false }, true], [{ ...pc, relayEnabled: false }, account, true], [{ ...pc, routePublishedAt: undefined }, account, true],
+    [{ ...pc, routePublishedAt: null }, account, true], [pc, account, false]];
+  for (const [p, a, r] of blocked) {
+    const status = connectionStatus(p as typeof pc, a, r);
+    assert.equal(status.ready, false);
+    assert.equal(status.next, connectionGuide(p as typeof pc, a, r), "the guide line and the status line are one sentence");
+  }
+  assert.equal(connectionStatus(pc, account, true).ready, true);
+  assert.equal(connectionStatus({ ...pc, accountPairing: false }, account, true).ready, true);
+  // The note names the trap: a PC's registration only makes it reachable, and the laptop needs its own registration to reach.
+  assert.match(PC_ONLY_NOTE, /^None of your devices can see these PCs yet: every device on your account is registered as a PC/);
+  assert.match(PC_ONLY_NOTE, /Add → A phone or laptop/);
+  assert.match(PC_ONLY_NOTE, /Back Channel Remote client \(Internet access… → Register as a remote\)/);
 });
