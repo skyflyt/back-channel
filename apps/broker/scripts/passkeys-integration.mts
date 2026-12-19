@@ -10,13 +10,16 @@ import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {prisma} from '../src/lib/db.ts';
+import {STEP_UP_ACTIONS,actionTakesTarget} from '../src/lib/step-up.ts';
 
 const database=new URL(process.env.DATABASE_URL??'');
 assert.ok(['127.0.0.1','localhost'].includes(database.hostname)&&database.pathname.endsWith('/dispatch_test'),'Dedicated local dispatch_test database required');
 
 // Rebuild the passkey tables from the migrations that run in production, in order (comments stripped: they
 // contain semicolons).
-const MIGRATIONS=['20261014090000_account_passkeys','20261016090000_passkey_credential_shape'];
+// The last one replaces the PasskeyChallenge constraint with the one production runs now (the step-up action list;
+// 20261021090000_secret_broker_phase1 set it before, but that migration also builds the secret broker's tables).
+const MIGRATIONS=['20261014090000_account_passkeys','20261016090000_passkey_credential_shape','20261219140000_passkey_step_up_actions'];
 for(const t of ['PasskeyChallenge','AccountPasskey'])await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "${t}" CASCADE`);
 for(const m of MIGRATIONS){
  const sql=readFileSync(new URL(`../prisma/migrations/${m}/migration.sql`,import.meta.url),'utf8').split('\n').map(l=>l.replace(/--.*$/,'')).join('\n');
@@ -65,6 +68,13 @@ try{
  await prisma.passkeyChallenge.update({where:{id:step.id},data:{answeredAt:new Date(),grantHash:randomBytes(32).toString('hex'),passkeyId:first.id}});
  await prisma.passkeyChallenge.update({where:{id:step.id},data:{usedAt:new Date()}});
  await prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'step_up',action:'connect_agent',challenge:challenge(),expiresAt:soon()}});
+ // Every step-up action the code knows must be storable with the target shape it uses (2026-12-19: grant_vault,
+ // approve_unlock and add_device were missing from the constraint, so their ceremonies answered 503).
+ for (const action of STEP_UP_ACTIONS) {
+   const targetId = !actionTakesTarget(action) ? null : action === 'approve_unlock' ? randomBytes(16).toString('base64url').slice(0, 22) : randomUUID();
+   await prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'step_up',action,targetId,challenge:challenge(),expiresAt:soon()}});
+   await refused(`a ${action} step-up with the wrong target`,()=>prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'step_up',action,targetId:targetId===null?randomUUID():null,challenge:challenge(),expiresAt:soon()}}));
+ }
  await refused('a registration with a target',()=>prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'register',targetId:'x',challenge:challenge(),expiresAt:soon()}}));
  await refused('an approval step-up without its target',()=>prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'step_up',action:'approve_session',challenge:challenge(),expiresAt:soon()}}));
  await refused('a connect step-up with a target',()=>prisma.passkeyChallenge.create({data:{accountId:account.id,kind:'step_up',action:'connect_agent',targetId:'x',challenge:challenge(),expiresAt:soon()}}));
