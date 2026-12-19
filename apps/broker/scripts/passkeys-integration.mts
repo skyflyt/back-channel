@@ -17,7 +17,9 @@ assert.ok(['127.0.0.1','localhost'].includes(database.hostname)&&database.pathna
 
 // Rebuild the passkey tables from the migrations that run in production, in order (comments stripped: they
 // contain semicolons).
-const MIGRATIONS=['20261014090000_account_passkeys','20261016090000_passkey_credential_shape'];
+// The last one replaces the PasskeyChallenge constraint with the one production runs now (the step-up action list;
+// 20261021090000_secret_broker_phase1 set it before, but that migration also builds the secret broker's tables).
+const MIGRATIONS=['20261014090000_account_passkeys','20261016090000_passkey_credential_shape','20261219140000_passkey_step_up_actions'];
 for(const t of ['PasskeyChallenge','AccountPasskey'])await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "${t}" CASCADE`);
 for(const m of MIGRATIONS){
  const sql=readFileSync(new URL(`../prisma/migrations/${m}/migration.sql`,import.meta.url),'utf8').split('\n').map(l=>l.replace(/--.*$/,'')).join('\n');
