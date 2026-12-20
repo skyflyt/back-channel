@@ -819,11 +819,12 @@ async function installationBlocks(db: Pick<Prisma.TransactionClient, "appBridgeD
 export const listHostsForRemote = (req: NextRequest) => handle(async () => {
   const { device } = await deviceContext(req, "appbridge.relay.pass");
   if (device.role !== "remote") fail(403, "scope");
-  // `?v=2` is a different reply shape (S1): v1 (no `v`) stays exactly as it was; any other `v` is refused.
+  // `?v=2` is a different reply shape (S1): v1 (no `v`) stays exactly as it was. `?v=3` is v2 plus, last, each PC's
+  // installation: a PC console links an account PC to the device of the same installation enrolled there. Any other `v` is refused.
   const v = req.nextUrl.searchParams.get("v");
   if (v !== null) {
-    if (v !== "2") fail(400, "invalid_request");
-    return hostsV2Reply(req, device);
+    if (v !== "2" && v !== "3") fail(400, "invalid_request");
+    return hostsV2Reply(req, device, v === "3");
   }
   const [hosts, pairings] = await Promise.all([
     prisma.appBridgeDevice.findMany({
@@ -865,6 +866,8 @@ export type HostV2 = {
   routeUpdatedAt: string | null; paired: boolean; enrollmentId: string | null; canEnrol: boolean; revokedThere: boolean;
   online: boolean; reachable: boolean; reason: HostReason | null;
 };
+/** One entry of GET /devices/self/hosts?v=3: the v2 members, then `installationId` (the PC's app installation; null for one registered by a code). */
+export type HostV3 = HostV2 & { installationId: string | null };
 const HOSTS_VERSION = /^[0-9a-f]{16}$/;
 const MAX_HOSTS_WAIT_SECONDS = 25;
 // One phone's long-poll re-reads the list about this often; route tests shorten it.
@@ -878,13 +881,14 @@ const hostsWaiters = new Map<string, number>();
 /**
  * Every live PC on the phone's account, reachable or not, each with why not (S1). Never another account's PC. A PC is
  * `online` while it holds a live presence lease. `version` is the first 16 hex of the SHA-256 of the canonical `hosts`
- * JSON, so it changes exactly when anything a phone would show changes.
+ * JSON, so it changes exactly when anything a phone would show changes. With `withInstallation` (v3) every entry ends
+ * with the PC's `installationId`, and the version is over that list.
  */
-export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId" | "installationId">, now = new Date()): Promise<{ version: string; hosts: HostV2[] }> {
+export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId" | "installationId">, now = new Date(), withInstallation = false): Promise<{ version: string; hosts: (HostV2 | HostV3)[] }> {
   const [hosts, pairings, presence, source, blocked] = await Promise.all([
     prisma.appBridgeDevice.findMany({
       where: { accountId: device.accountId, role: "host", revokedAt: null },
-      select: { id: true, label: true, enabled: true, relayEnabled: true, identitySpkiSha256: true, routeDescriptor: true, lanEndpoint: true, routeUpdatedAt: true, accountPairing: true },
+      select: { id: true, label: true, enabled: true, relayEnabled: true, identitySpkiSha256: true, routeDescriptor: true, lanEndpoint: true, routeUpdatedAt: true, accountPairing: true, installationId: true },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 50,
     }),
     prisma.appBridgePairing.findMany({ where: { remoteDeviceId: device.id }, select: { hostDeviceId: true, enrollmentId: true, withdrawnAt: true } }),
@@ -898,13 +902,13 @@ export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId" |
   }
   const online = new Set(presence.map(l => l.hostDeviceId));
   const rollout = rolloutOn();
-  const list: HostV2[] = hosts.map(h => {
+  const list: (HostV2 | HostV3)[] = hosts.map(h => {
     const pairing = byHost.get(h.id);
     const live = pairing && !pairing.withdrawnAt ? pairing : null;
     const reason: HostReason | null = !h.enabled ? "disabled" : !rollout ? "rollout_off" : !source ? "not_entitled" : !h.relayEnabled ? "relay_off"
       : !h.routeDescriptor || !h.identitySpkiSha256 ? "no_route" : null;
     const reachable = reason === null;
-    return {
+    const entry: HostV2 = {
       hostDeviceId: h.id, label: h.label, identitySpkiSha256: h.identitySpkiSha256 ?? null, descriptor: h.routeDescriptor ?? null, lanEndpoint: h.lanEndpoint ?? null,
       routeUpdatedAt: h.routeUpdatedAt?.toISOString() ?? null,
       paired: !!live, enrollmentId: live?.enrollmentId ?? null,
@@ -912,6 +916,7 @@ export async function hostsV2(device: Pick<AppBridgeDevice, "id" | "accountId" |
       revokedThere: (!!pairing && !live) || (!pairing && blocked.has(h.id)),
       online: online.has(h.id), reachable, reason,
     };
+    return withInstallation ? { ...entry, installationId: h.installationId ?? null } : entry;
   });
   return { version: createHash("sha256").update(JSON.stringify(list)).digest("hex").slice(0, 16), hosts: list };
 }
@@ -926,12 +931,12 @@ function hostsWaitQuery(req: NextRequest): { waitMs: number; since: string | nul
 }
 
 /**
- * GET /devices/self/hosts?v=2[&wait=N&since=V]. With `wait` and `since`, the reply is held until the list's version
+ * GET /devices/self/hosts?v=2|3[&wait=N&since=V]. With `wait` and `since`, the reply is held until the list's version
  * differs from `since` (re-read about every 2 s) or the wait runs out, then the current list is returned either way.
  */
-async function hostsV2Reply(req: NextRequest, device: AppBridgeDevice): Promise<NextResponse> {
+async function hostsV2Reply(req: NextRequest, device: AppBridgeDevice, withInstallation = false): Promise<NextResponse> {
   const { waitMs, since } = hostsWaitQuery(req);
-  let view = await hostsV2(device);
+  let view = await hostsV2(device, new Date(), withInstallation);
   if (waitMs > 0 && since !== null && view.version === since) {
     const held = hostsWaiters.get(device.accountId) ?? 0;
     if (held >= MAX_HOSTS_WAITERS_PER_ACCOUNT) fail(429, "rate_limited", 1);
@@ -942,7 +947,7 @@ async function hostsV2Reply(req: NextRequest, device: AppBridgeDevice): Promise<
         const left = deadline - Date.now();
         if (left <= 0) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(hostsPollMs, left)));
-        view = await hostsV2(device);
+        view = await hostsV2(device, new Date(), withInstallation);
       }
     } finally {
       const n = (hostsWaiters.get(device.accountId) ?? 1) - 1;

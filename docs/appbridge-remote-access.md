@@ -117,6 +117,7 @@ All routes are under `/api/appbridge/v1`.
 | `POST /devices/self/unlock-requests/{deviceId}/approve` | `appbridge.relay.pass` | — | `204`. An approved phone or laptop approves a held one of the same account (`404` for any other id; approving an approved one changes nothing). `403 unlock_held` from a held caller, so a held device never approves itself. 30 a minute per approving device. |
 | `GET /devices/self/hosts` | `appbridge.relay.pass` | — | `{ hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere }] }`: the account's relay-on PCs that published a route. Remote devices only. Unchanged by v2. |
 | `GET /devices/self/hosts?v=2[&wait=N&since=V]` | `appbridge.relay.pass` | — | `{ version, hosts: [{ hostDeviceId, label, identitySpkiSha256, descriptor, lanEndpoint, routeUpdatedAt, paired, enrollmentId, canEnrol, revokedThere, online, reachable, reason }] }`: **every** live PC on the account, with why it can't be reached. See **The PC list, v2** below. Remote devices only. |
+| `GET /devices/self/hosts?v=3[&wait=N&since=V]` | `appbridge.relay.pass` | — | v2 with exactly one more member, last, on every entry: `installationId` (the PC's app installation; `null` for a PC registered by a code). The version is over this list. See **The PC list, v3** below. Remote devices only. |
 | `DELETE /hosts/self/pairings/{enrollmentId}` | `appbridge.host.relay` | — | `204`. Host devices only. |
 | `GET /hosts/self/pairings` | `appbridge.host.relay` | — | `{ pairings: [{ enrollmentId, remoteDeviceId, attestedOnEnrolLeg, attestedAt }] }`: this PC's live pairings. `attestedOnEnrolLeg` is `true` only when the PC's attest said `enrol: true` while an enrol leg between exactly that PC and that remote was live; `false` when those did not both hold (no evidence of account pairing, not proof of a pairing on the PC's network); `null` for a pairing attested before 2026-10-24. Host devices only. |
 | `POST /relay/presence-passes` | `appbridge.relay.presence` | `{}` | `{ pass, expiresAt, relay }`, or `409 presence_capacity` when this PC holds no live presence lease and the account is at its presence cap (see **Presence cap** under the relay routes). |
@@ -157,7 +158,7 @@ tell a missing PC from a broken one. Both the Windows client and Android parse t
 on any entry rejects the whole list. So v2 is asked for explicitly, and v1 (no query) stays exactly as it was.
 
 - **Request:** `GET /devices/self/hosts?v=2`, optionally with `&wait=N&since=V`. Remote devices only. Any other `v`
-  (including `v=1`) is `400 invalid_request`, and so is a `wait` outside 0 to 25 or a `since` that is not 16 lowercase
+  but `3` (including `v=1`) is `400 invalid_request`, and so is a `wait` outside 0 to 25 or a `since` that is not 16 lowercase
   hex.
 - **Reply, exactly:** `{ "version": "<16 lowercase hex>", "hosts": [entry, …] }`, at most 50 entries, oldest PC first.
 - **Entry, exactly these members, in this order:** `hostDeviceId`, `label`, `identitySpkiSha256` (or `null`),
@@ -181,6 +182,14 @@ on any entry rejects the whole list. So v2 is asked for explicitly, and v1 (no q
 **Detecting the shape.** Brokers before 2026-12-14 ignore `?v=2` and answer v1. A client that asks for v2 tells the
 two apart from the reply: v2 always has `version`, v1 never does. The same holds for the other v2 replies below
 (`/hosts/self/remotes?v=2` entries carry `unlockHeld`, `/account/devices?v=2` devices carry `unlockHeld`).
+
+**The PC list, v3 (2026-12-19).** `?v=3` is the v2 list with exactly one more member, last, on every entry:
+`installationId`, the PC's app installation (22 characters of `A-Za-z0-9_-`), or `null` for a PC registered by a code.
+Everything else (which PCs, the long-poll, the limits) is v2's; `version` is over the v3 list. It is for the PC console's
+Your PCs: a laptop signed in once is a PC and a phone-like remote of one installation, so the console can show "Laptop" and
+the device that laptop enrolled at this PC as one thing, and set what it may use there. A broker before v3 answers
+`?v=3` with `400 invalid_request`; the console then reads v2 and links nothing. The console only compares the
+installation; it never shows or logs it.
 
 #### Installations (same-account access S4, 2026-12-14)
 

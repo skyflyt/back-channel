@@ -1916,7 +1916,7 @@ test("S1: v2 lists every live PC on the account with exactly its members, reacha
 
 test("S1: v2 refuses any other v, a malformed wait or since, a PC's credential, and anything but an ab_ bearer", async () => {
   const host = await register("host"); const remote = await register("remote");
-  for (const q of ["?v=1", "?v=3", "?v=", "?v=2&wait=26", "?v=2&wait=-1", "?v=2&wait=1.5", "?v=2&since=ABCDEF0123456789", "?v=2&since=abc", "?v=2&wait=5&since=0123456789abcdef0"]) {
+  for (const q of ["?v=1", "?v=4", "?v=", "?v=2&wait=26", "?v=2&wait=-1", "?v=2&wait=1.5", "?v=2&since=ABCDEF0123456789", "?v=2&since=abc", "?v=2&wait=5&since=0123456789abcdef0"]) {
     const r = await hostsQuery(remote, q);
     assert.equal(r.status, 400, q); assert.deepEqual(await r.json(), { error: "invalid_request" });
   }
@@ -1925,6 +1925,29 @@ test("S1: v2 refuses any other v, a malformed wait or since, a PC's credential, 
   // v1 ignores a query it never read, as before.
   assert.equal((await hostsQuery(remote, "?wait=5")).status, 200);
   assert.deepEqual(Object.keys(await (await hostsQuery(remote, "?wait=5")).json()), ["hosts"]);
+});
+
+test("v3: the v2 list plus, last on every entry, the PC's installation; v2 never carries it; the version is over the v3 list", async () => {
+  const INSTALLED = "Inst_v3_abcdefghijklmn";
+  const signedIn = await registerInstalled("host", INSTALLED, "Laptop");
+  const byCode = await register("host", "a", "Desk");
+  const remote = await register("remote");
+  await entitle();
+  const r = await hostsQuery(remote, "?v=3");
+  assert.equal(r.status, 200); assert.equal(r.headers.get("cache-control"), "no-store");
+  const body = await r.json();
+  assert.deepEqual(Object.keys(body), ["version", "hosts"]);
+  for (const h of body.hosts) assert.deepEqual(Object.keys(h), [...V2_MEMBERS, "installationId"], "exactly the v2 members, then installationId");
+  const by = Object.fromEntries(body.hosts.map((h: Row) => [h.hostDeviceId, h]));
+  assert.equal(by[signedIn.deviceId].installationId, INSTALLED, "a PC registered by the sign-in carries its installation");
+  assert.equal(by[byCode.deviceId].installationId, null, "a PC registered by a code has none");
+  assert.equal(body.version, createHash("sha256").update(JSON.stringify(body.hosts)).digest("hex").slice(0, 16));
+  const v2 = await (await hostsQuery(remote, "?v=2")).json();
+  for (const h of v2.hosts) assert.deepEqual(Object.keys(h), V2_MEMBERS, "v2 is unchanged");
+  assert.ok(!JSON.stringify(v2).includes(INSTALLED));
+  // The long-poll works on v3 too: an unchanged list answers at the end of the wait with the same version.
+  assert.equal((await (await hostsQuery(remote, `?v=3&wait=0&since=${body.version}`)).json()).version, body.version);
+  assert.equal((await hostsQuery(signedIn, "?v=3")).status, 403, "remotes only");
 });
 
 test("S1: long-poll holds until the version differs from since, re-reading the list, and returns at once when it already differs", async () => {
