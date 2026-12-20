@@ -3,6 +3,8 @@ param(
     [string]$Name = "$env:COMPUTERNAME agent",
     [uri]$Broker = 'https://back-channel.app',
     [switch]$StartAtLogon,
+    [switch]$Lists,
+    [switch]$Vault,
     [switch]$CheckPrerequisitesOnly,
     # Non-interactive (the AppBridge console's sign-in, same-account access S8): read the worker code from STANDARD
     # INPUT, one line, and ask nothing. Never from the command line, an environment variable or a file. A first install
@@ -158,9 +160,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed. The worker has not been sta
 $taskNodeLiteral = "'" + $taskNode.Replace("'", "''") + "'"
 $taskCliLiteral = "'" + $taskCli.Replace("'", "''") + "'"
 $taskStateLiteral = "'" + $taskState.Replace("'", "''") + "'"
+# -Lists and -Vault add those modes to the worker both launchers run (run --lists / --vault). Running the installer
+# again keeps the modes the install already has: in the manual launcher, or in the task's own command line.
+$taskOldLauncher = if (Test-Path -LiteralPath $taskLauncher) { [string](Get-Content -LiteralPath $taskLauncher -Raw) } else { '' }
+$taskOldAction = if ($taskTask) { [string](@($taskTask.Actions | ForEach-Object { $_.Arguments }) -join ' ') } else { '' }
+$taskModes = @()
+if ($Lists -or $taskOldLauncher.Contains("'--lists'") -or $taskOldAction.Contains(' --lists')) { $taskModes += '--lists' }
+if ($Vault -or $taskOldLauncher.Contains("'--vault'") -or $taskOldAction.Contains(' --vault')) { $taskModes += '--vault' }
+$taskModeArgs = ($taskModes | ForEach-Object { ", '$_'" }) -join ''
 @"
 `$ErrorActionPreference = 'Stop'
-`$worker = Start-Process -FilePath $taskNodeLiteral -ArgumentList @('"' + $taskCliLiteral + '"', '--state', '"' + $taskStateLiteral + '"', 'run', '--parent-pid', "`$PID") -WindowStyle Hidden -Wait -PassThru
+`$worker = Start-Process -FilePath $taskNodeLiteral -ArgumentList @('"' + $taskCliLiteral + '"', '--state', '"' + $taskStateLiteral + '"', 'run', '--parent-pid', "`$PID"$taskModeArgs) -WindowStyle Hidden -Wait -PassThru
 exit `$worker.ExitCode
 "@ | Set-Content -LiteralPath $taskLauncher -Encoding UTF8
 # The task runs the hidden launcher with wscript.exe (a windowed program: no console flashes, as powershell.exe did).
@@ -170,7 +180,7 @@ foreach ($taskArgPath in @($taskHiddenLauncher, $taskNode, $taskCli, $taskState)
     if ($taskArgPath.Contains('"')) { throw "Unexpected quote in a path: $taskArgPath" }
 }
 $taskWscript = Join-Path ([Environment]::SystemDirectory) 'wscript.exe'
-$taskAction = New-ScheduledTaskAction -Execute $taskWscript -Argument ('//B //NoLogo //E:JScript "' + $taskHiddenLauncher + '" "' + $taskNode + '" "' + $taskCli + '" "' + $taskState + '"')
+$taskAction = New-ScheduledTaskAction -Execute $taskWscript -Argument ('//B //NoLogo //E:JScript "' + $taskHiddenLauncher + '" "' + $taskNode + '" "' + $taskCli + '" "' + $taskState + '"' + (($taskModes | ForEach-Object { ' ' + $_ }) -join ''))
 $taskUpdated = $false
 $taskUpdateRefused = $false
 if ($taskTask) {
@@ -190,6 +200,7 @@ if ($taskTask) {
 }
 Write-Host "Installed at $taskInstall"
 Write-Host "Local state: $taskState"
+if ($taskModes.Count) { Write-Host ('The worker runs with ' + ($taskModes -join ' ') + ' as well as Dispatch.') } else { Write-Host 'The worker runs Dispatch only: add -Vault to answer vault reads, -Lists to work Lists tasks.' }
 Write-Host 'Enrollment does not authorize execution. Pin the other agent and add a local project profile before sending a job.'
 Write-Host "Worker CLI: & `"$taskNode`" `"$taskCli`" --state `"$taskState`""
 Write-Host 'Complete setup with the CLI trust --file peer.json and profile --name NAME --file profile.json commands.'
@@ -205,6 +216,7 @@ if ($taskUpdated) {
     # The task still runs the same launcher file, which now starts the new worker, so only the new command line is missing.
     Write-Host 'Kept the BackChannel-Worker task''s existing command: Windows refused to change it (it was probably created from an elevated PowerShell).'
     Write-Host 'It runs the updated worker all the same. If PowerShell scripts are blocked on this PC, run this installer once from an elevated PowerShell.'
+    if ($taskModes.Count -and -not $taskOldAction.Contains('run-worker.ps1')) { Write-Host ('Its command may not pass ' + ($taskModes -join ' ') + ' yet: run this installer once from an elevated PowerShell to add them.') }
     if ($taskWasRunning -and (Get-ScheduledTask -TaskName 'BackChannel-Worker').State -ne 'Disabled') {
         Start-ScheduledTask -TaskName 'BackChannel-Worker'
         Write-Host 'Started the worker again.'

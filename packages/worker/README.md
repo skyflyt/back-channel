@@ -63,10 +63,14 @@ then `Start-ScheduledTask -TaskName 'BackChannel-Worker'`. Without that option,
 run the printed `run-worker.ps1` launcher after setup. The bootstrap does not
 start an incomplete worker or hold its setup lock.
 
+`-Vault` and `-Lists` make the task, and the manual launcher, run the worker with `run --vault` and `--lists`; without
+them it runs Dispatch only and never answers vault reads. Running the bootstrap again keeps the modes the install
+already has.
+
 The task runs the bundle's hidden launcher, `launcher/run-hidden.js`, with
 `wscript.exe //B //NoLogo //E:JScript run-hidden.js <node.exe> <cli.mjs> <state>`. wscript is a windowed program, so
 no console window flashes at logon, as it did with the old `powershell.exe` action. The launcher is JScript, because
-Windows is retiring VBScript. It starts the worker with no window as `run --parent-pid parent` and waits for it.
+Windows is retiring VBScript. It starts the worker with no window as `run --parent-pid parent` (plus `--vault` or `--lists` when installed with them) and waits for it.
 `parent` means the process that started the worker, which is the launcher, so stopping the task (which ends the
 launcher) also stops the worker within about 5 seconds. The launcher is listed in the bundle manifest and checked by
 hash like every other file. `run-worker.ps1` is still written, to start the worker by hand. Running the bootstrap
@@ -259,7 +263,8 @@ a sync stuck, and edits that haven't been pushed aren't served. It fetches again
    fetches with your own saved credentials: `vault-token --file token.txt` (or `--file -` to paste it on stdin).
    It is kept in the worker's private state, given to git in its environment, and never sent to Back Channel.
 4. Check it with `vault` (fetches once and prints the commit, its time and how fresh it is), then run
-   `run --vault` (it can run with `--lists` and Dispatch in one worker).
+   `run --vault` (it can run with `--lists` and Dispatch in one worker). For the `BackChannel-Worker` scheduled task,
+   run the Windows bootstrap with `-Vault` so its launcher passes `--vault`.
 
 Each answer carries `commit`, `as_of` (the commit's time), `fetched_at`, `stale_seconds` and `fetch_ok`, and a read
 carries the note's `version` (`sha256:` of its bytes). Errors are fixed sentences, never git's own output. Back
